@@ -70,8 +70,10 @@ def generate_instance(config):
     for i, node in enumerate(cells):
         caps = {sp: rng.randint(1, max_cap) for sp in sorted(accepted_sets[i])}
         shelters.append(Shelter(i, node, caps))
-    shelters.append(Shelter(len(shelters), map_instance.overflow_node, {}, is_overflow=True))
-
+        
+    overflow_caps = {sp: math.inf for sp in SPECIES}
+    shelters.append(Shelter(len(shelters), map_instance.overflow_node, overflow_caps, is_overflow=True))
+    
     vehicles = [
         Vehicle(v, config.vehicle_capacity, map_instance.base_node)
         for v in range(config.num_vehicles)
