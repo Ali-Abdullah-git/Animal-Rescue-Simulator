@@ -7,9 +7,11 @@ Constraints: shelter capacity, checked with Shelter.can_accept
 Objective:   fewest overflow placements first, then least total animal-to-shelter distance
 """
 
+import time
+
 
 def reset_shelters(problem):
-    """Put every shelter back to its full capacity."""
+    """Puts every shelter back to its full capacity."""
     for shelter in problem.shelters:
         shelter.reset()
 
@@ -23,9 +25,8 @@ def find_overflow(problem):
 
 
 def assignment_cost(problem, assignment, dist):
-    """Returns (overflow count, total distance).
-    Python compares tuples item by item, so overflow count decides first
-    and distance only breaks ties."""
+    """Returns (overflow count, total distance). Tuples compare item by item,
+    so the overflow count decides first and distance only breaks ties."""
     overflow = 0
     distance = 0
     for animal_id, shelter_id in assignment.items():
@@ -70,13 +71,54 @@ def greedy_assignment(problem, dist):
 
 class CspSolver:
     def __init__(self):
-        self.stats = {"nodes": 0, "backtracks": 0}
+        self.stats = {"nodes": 0, "backtracks": 0, "runtime": 0.0}
         self.best_assignment = None
         self.best_cost = None
 
+    def select_variable(self, open_ids):
+        """MRV (Minimum Remaining Values): the animal with the fewest legal shelters."""
+        return min(open_ids, key=lambda aid: len(self.domains[aid]))
+
+    def order_values(self, animal):
+        """Real shelters from nearest to farthest, then the overflow site last."""
+        values = self.domains[animal.id]
+        real = [sid for sid in values if not self.shelters[sid].is_overflow]
+        overflow = [sid for sid in values if self.shelters[sid].is_overflow]
+        real.sort(key=lambda sid: self.dist[animal.node][self.shelters[sid].node])
+        return real + overflow
+
+    def forward_check(self, shelter):
+        """After a place in `shelter` fills up, remove it from the domains of unassigned
+        animals it can no longer take. Returns (ok, removed): ok is False if some
+        domain became empty; removed is the list of changes needed to undo."""
+        if shelter.is_overflow:
+            return True, []  # the overflow site never fills up, so nothing changes
+
+        removed = []
+        ok = True
+        for animal_id, animal in self.animals.items():
+            if animal_id in self.assigned:
+                continue
+            domain = self.domains[animal_id]
+            if shelter.id in domain and not shelter.can_accept(animal):
+                domain.remove(shelter.id)
+                removed.append((animal_id, shelter.id))
+                if not domain:
+                    ok = False
+        return ok, removed
+
+    def undo(self, animal, shelter, removed):
+        """Reverses one assignment: restores removed domain values, frees the place,
+        and unassigns the animal."""
+        for animal_id, shelter_id in removed:
+            self.domains[animal_id].append(shelter_id)
+        shelter.release(animal)
+        del self.assigned[animal.id]
+
     def solve(self, problem, dist):
         """Returns {animal_id: shelter_id} with the lowest cost, or None if none exists."""
-        self.stats = {"nodes": 0, "backtracks": 0}
+        start = time.perf_counter()
+        self.stats = {"nodes": 0, "backtracks": 0, "runtime": 0.0}
         self.best_assignment = None
         self.best_cost = None
 
@@ -99,15 +141,14 @@ class CspSolver:
         self._search(0, 0)
 
         reset_shelters(problem)
+        self.stats["runtime"] = time.perf_counter() - start
         return self.best_assignment
 
     def _search(self, overflow, distance):
-        """Assigns one animal per level and tries every shelter in its domain."""
+        """Assigns one animal per level and tries each shelter in its domain."""
         self.stats["nodes"] += 1
 
-        open_ids = [
-            animal_id for animal_id in self.animals if animal_id not in self.assigned
-        ]
+        open_ids = [aid for aid in self.animals if aid not in self.assigned]
 
         # Every animal has a shelter: keep this result if it is the best so far
         if not open_ids:
@@ -117,17 +158,21 @@ class CspSolver:
                 self.best_assignment = dict(self.assigned)
             return
 
-        # Pick the animal with the fewest legal shelters left (MRV: Minimum-Remaining-Values)
-        animal_id = min(open_ids, key=lambda aid: len(self.domains[aid]))
+        animal_id = self.select_variable(open_ids)
         animal = self.animals[animal_id]
 
-        for shelter_id in self._ordered_values(animal):
+        for shelter_id in self.order_values(animal):
             shelter = self.shelters[shelter_id]
+
+            # Safety check: forward checking should already guarantee this
+            if not shelter.can_accept(animal):
+                continue
+
             new_overflow = overflow + (1 if shelter.is_overflow else 0)
             new_distance = distance + self.dist[animal.node][shelter.node]
 
             # Prune: costs only grow as animals are added, so a branch that is
-            # already not better than the best complete result cannot win
+            # not better than the best complete result can never win
             if (
                 self.best_cost is not None
                 and (new_overflow, new_distance) >= self.best_cost
@@ -138,46 +183,12 @@ class CspSolver:
             shelter.place(animal)
             self.assigned[animal_id] = shelter_id
 
-            ok, removed = self._forward_check(shelter)
+            ok, removed = self.forward_check(shelter)
             if ok:
                 self._search(new_overflow, new_distance)
 
-            self._undo(animal, shelter, removed)
+            self.undo(animal, shelter, removed)
             self.stats["backtracks"] += 1
-
-    def _ordered_values(self, animal):
-        """Real shelters from nearest to farthest, then the overflow site last."""
-        values = self.domains[animal.id]
-        real = [sid for sid in values if not self.shelters[sid].is_overflow]
-        overflow = [sid for sid in values if self.shelters[sid].is_overflow]
-        real.sort(key=lambda sid: self.dist[animal.node][self.shelters[sid].node])
-        return real + overflow
-
-    def _forward_check(self, shelter):
-        """After filling a place in `shelter`, remove it from the domains of unassigned
-        animals that can no longer be accepted there.
-        Returns (ok, removed): ok is False if some domain became empty;
-        removed lists the changes so they can be undone."""
-        removed = []
-        ok = True
-        for animal_id, animal in self.animals.items():
-            if animal_id in self.assigned:
-                continue
-            domain = self.domains[animal_id]
-            if shelter.id in domain and not shelter.can_accept(animal):
-                domain.remove(shelter.id)
-                removed.append((animal_id, shelter.id))
-                if not domain:
-                    ok = False
-        return ok, removed
-
-    def _undo(self, animal, shelter, removed):
-        """Reverses one assignment: restores removed domain values, frees the seat,
-        and unassigns the animal."""
-        for animal_id, shelter_id in removed:
-            self.domains[animal_id].append(shelter_id)
-        shelter.release(animal)
-        del self.assigned[animal.id]
 
 
 def solve_assignment(problem, dist):
