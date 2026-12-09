@@ -1,6 +1,9 @@
-import random
-
 from interfaces import Event, PICKUP, DROP, RETURN
+
+
+# ---------------------------------------------------------------------------
+# Route validation (load rules from the team plan)
+# ---------------------------------------------------------------------------
 
 def peak_load(route):
     """Largest number of animals on board at any moment (ignores validity)."""
@@ -20,8 +23,9 @@ def peak_load(route):
 
 
 def is_valid_route(route, capacity):
-    """Load rules: no PICKUP at full capacity, no DROP for an animal that is not on board, no 
-    animal picked up twice, nothing left on board, and exactly one RETURN as the last event."""
+    """Load rules: no PICKUP at full capacity, no DROP for an animal that is not
+    on board, no animal picked up twice, nothing left on board, and exactly one
+    RETURN as the last event."""
 
     if not route or route[-1].kind != RETURN:
         return False
@@ -33,14 +37,14 @@ def is_valid_route(route, capacity):
         if event.kind == PICKUP:
             if event.animal_id in picked or len(onboard) >= capacity:
                 return False
-            
+
             picked.add(event.animal_id)
             onboard.add(event.animal_id)
 
         elif event.kind == DROP:
             if event.animal_id not in onboard:
                 return False
-            
+
             onboard.remove(event.animal_id)
 
         else:  # a RETURN in the middle, or an unknown event
@@ -49,8 +53,17 @@ def is_valid_route(route, capacity):
     return not onboard
 
 
+def _capacity_of(vehicles, idx, route):
+    """Capacity of vehicle idx. If the vehicle is unknown, fall back to the
+    route's own peak load (a valid route never exceeds the real capacity)."""
+
+    if vehicles and idx < len(vehicles):
+        return vehicles[idx].capacity
+    return peak_load(route)
+
+
 # ---------------------------------------------------------------------------
-# Neighbourhood for local search
+# Neighbourhood for local search: moves inside one route
 # ---------------------------------------------------------------------------
 
 def neighbour_route(route, rng, capacity=None, max_tries=50):
@@ -116,6 +129,97 @@ def neighbour_route(route, rng, capacity=None, max_tries=50):
 
 
 # ---------------------------------------------------------------------------
+# [P2] Cross-route moves: several vehicles
+# ---------------------------------------------------------------------------
+
+def transfer_animal(route_from, route_to, animal_id, cap_from, cap_to, rng, max_tries=30):
+    """Moves animal_id's PICKUP and DROP from route_from into route_to.
+
+    Returns (new_from, new_to). If the move is not possible, both input routes
+    are returned unchanged (the same list objects), so a caller can detect a
+    failed transfer with `new_to is route_to`.
+    """
+    if cap_from is None:
+        cap_from = peak_load(route_from)
+
+    if cap_to is None:
+        cap_to = peak_load(route_to)
+
+    # 1. Remove the animal from the source route (RETURN has no animal_id)
+    new_from = [
+        e for e in route_from
+        if not (e.animal_id == animal_id and e.kind in (PICKUP, DROP))
+    ]
+
+    # The source route must stay valid (an empty one is just [RETURN])
+    if len(new_from) == len(route_from) or not is_valid_route(new_from, cap_from):
+        return route_from, route_to
+
+    # 2. Insert the animal into the target route
+    body_to = list(route_to[:-1])
+
+    for _ in range(max_tries):
+        pos_p = rng.randint(0, len(body_to))
+        pos_d = rng.randint(pos_p, len(body_to))
+
+        cand_to = list(body_to)
+        cand_to.insert(pos_p, Event(PICKUP, animal_id))
+
+        cand_to.insert(pos_d + 1, Event(DROP, animal_id))  # always after the pickup
+        cand_to.append(route_to[-1])
+
+        if is_valid_route(cand_to, cap_to):
+            return new_from, cand_to
+
+    return route_from, route_to
+
+
+def neighbour_routes(routes, vehicles, rng):
+    """Neighbour of a whole solution (one route per vehicle) [P2].
+
+    With several vehicles, half of the time it tries to move one animal from
+    one vehicle to another. Otherwise (or if that move fails) it changes one
+    route with neighbour_route. Every returned route passes the load rules
+    of its own vehicle. The input routes are not modified.
+    """
+    routes = [list(r) for r in routes]
+
+    if not routes:
+        return routes
+
+    if len(routes) >= 2 and rng.random() < 0.5:
+        idx_from, idx_to = rng.sample(range(len(routes)), 2)
+        route_from = routes[idx_from]
+        route_to = routes[idx_to]
+
+        animals_in_route = [e.animal_id for e in route_from if e.kind == PICKUP]
+
+        if animals_in_route:
+            target_animal = rng.choice(animals_in_route)
+
+            new_from, new_to = transfer_animal(
+                route_from,
+                route_to,
+                target_animal,
+                _capacity_of(vehicles, idx_from, route_from),
+                _capacity_of(vehicles, idx_to, route_to),
+                rng,
+            )
+
+            if new_to is not route_to:  # the transfer worked
+                routes[idx_from] = new_from
+                routes[idx_to] = new_to
+                return routes
+
+    # Fall back to a change inside one route
+    idx = rng.randrange(len(routes))
+    routes[idx] = neighbour_route(
+        routes[idx], rng, capacity=_capacity_of(vehicles, idx, routes[idx])
+    )
+    return routes
+
+
+# ---------------------------------------------------------------------------
 # Greedy routing
 # ---------------------------------------------------------------------------
 
@@ -145,8 +249,9 @@ def _build_vehicle_route(problem, assignment, dist, vehicle, animals):
         while unpicked and len(onboard) < capacity:
             animal_id = min(
                 unpicked,
-                key=lambda aid: (dist[current][problem.animal_map[aid].node], aid),)
-            
+                key=lambda aid: (dist[current][problem.animal_map[aid].node], aid),
+            )
+
             route.append(Event(PICKUP, animal_id))
             current = problem.animal_map[animal_id].node
 
@@ -158,7 +263,8 @@ def _build_vehicle_route(problem, assignment, dist, vehicle, animals):
                 onboard,
                 key=lambda aid: (
                     dist[current][problem.shelter_map[assignment[aid]].node],
-                    aid,),
+                    aid,
+                ),
             )
             route.append(Event(DROP, animal_id))
 
@@ -175,7 +281,7 @@ def greedy_route(problem, assignment, dist):
 
     if not problem.vehicles:
         raise ValueError("No vehicles are available.")
-    
+
     if assignment is None:
         raise ValueError("No shelter assignment was given.")
 
@@ -194,7 +300,7 @@ def optimize_routes(problem, assignment, dist):
 
     if not vehicles:
         raise ValueError("No vehicles are available.")
-    
+
     if assignment is None:
         raise ValueError("No shelter assignment was given.")
 
@@ -210,4 +316,5 @@ def optimize_routes(problem, assignment, dist):
 
     return [
         _build_vehicle_route(problem, assignment, dist, vehicle, group)
-        for vehicle, group in zip(vehicles, groups)]
+        for vehicle, group in zip(vehicles, groups)
+    ]
