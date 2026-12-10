@@ -1,0 +1,13 @@
+suite,map_size,num_vehicles,num_animals,vehicle_capacity,shelter_count,w_dist,w_sev,w_over,seed,method,distance,severity_delay,overflow_count,total_cost,runtime,search_evaluations,csp_nodes,csp_backtracks,optimality_gap
+vehicle_capacity_sweep,7,1,6,1,2,1.0,1.0,1000.0,0,csp+hill,76.0,298.0,4,4374.0,0.17720829999962007,10011,21,27,
+vehicle_capacity_sweep,7,1,6,1,2,1.0,1.0,1000.0,1,csp+hill,78.0,350.0,3,3428.0,0.17454259999976784,10011,24,44,
+vehicle_capacity_sweep,7,1,6,1,2,1.0,1.0,1000.0,2,csp+hill,88.0,582.0,1,1670.0,0.18884760000037204,10011,12,20,
+vehicle_capacity_sweep,7,1,6,2,2,1.0,1.0,1000.0,0,csp+hill,56.0,258.0,4,4314.0,0.13966219999929308,10011,21,27,
+vehicle_capacity_sweep,7,1,6,2,2,1.0,1.0,1000.0,1,csp+hill,60.0,300.0,3,3360.0,0.1377255999996123,10011,24,44,
+vehicle_capacity_sweep,7,1,6,2,2,1.0,1.0,1000.0,2,csp+hill,52.0,362.0,1,1414.0,0.13184800000090036,10011,12,20,
+vehicle_capacity_sweep,7,1,6,3,2,1.0,1.0,1000.0,0,csp+hill,58.0,204.0,4,4262.0,0.11675130000003264,10011,21,27,
+vehicle_capacity_sweep,7,1,6,3,2,1.0,1.0,1000.0,1,csp+hill,46.0,272.0,3,3318.0,0.11881249999896681,10011,24,44,
+vehicle_capacity_sweep,7,1,6,3,2,1.0,1.0,1000.0,2,csp+hill,50.0,344.0,1,1394.0,0.11466999999902328,10011,12,20,
+vehicle_capacity_sweep,7,1,6,5,2,1.0,1.0,1000.0,0,csp+hill,58.0,204.0,4,4262.0,0.11029000000053202,10011,21,27,
+vehicle_capacity_sweep,7,1,6,5,2,1.0,1.0,1000.0,1,csp+hill,42.0,266.0,3,3308.0,0.10463279999930819,10011,24,44,
+vehicle_capacity_sweep,7,1,6,5,2,1.0,1.0,1000.0,2,csp+hill,40.0,338.0,1,1378.0,0.10271670000111044,10011,12,20,

@@ -1,0 +1,11 @@
+suite,map_size,num_vehicles,num_animals,vehicle_capacity,shelter_count,w_dist,w_sev,w_over,seed,method,distance,severity_delay,overflow_count,total_cost,runtime,search_evaluations,csp_nodes,csp_backtracks,optimality_gap
+severity_weight_on_off,7,1,6,2,2,1.0,1.0,1000.0,0,csp+hill,56.0,258.0,4,4314.0,0.13748560000021826,10011,21,27,
+severity_weight_on_off,7,1,6,2,2,1.0,1.0,1000.0,1,csp+hill,60.0,300.0,3,3360.0,0.13748820000000705,10011,24,44,
+severity_weight_on_off,7,1,6,2,2,1.0,1.0,1000.0,2,csp+hill,52.0,362.0,1,1414.0,0.13059969999994792,10011,12,20,
+severity_weight_on_off,7,1,6,2,2,1.0,1.0,1000.0,3,csp+hill,50.0,258.0,0,308.0,0.1354124999998021,10011,7,12,
+severity_weight_on_off,7,1,6,2,2,1.0,1.0,1000.0,4,csp+hill,74.0,354.0,0,428.0,0.13499809999848367,10011,11,25,
+severity_weight_on_off,7,1,6,2,2,1.0,0.0,1000.0,0,csp+hill,56.0,278.0,4,4056.0,0.14043490000040038,10011,21,27,
+severity_weight_on_off,7,1,6,2,2,1.0,0.0,1000.0,1,csp+hill,56.0,340.0,3,3056.0,0.13756050000120013,10011,24,44,
+severity_weight_on_off,7,1,6,2,2,1.0,0.0,1000.0,2,csp+hill,52.0,386.0,1,1052.0,0.1349709999994957,10011,12,20,
+severity_weight_on_off,7,1,6,2,2,1.0,0.0,1000.0,3,csp+hill,50.0,258.0,0,50.0,0.13529059999927995,10011,7,12,
+severity_weight_on_off,7,1,6,2,2,1.0,0.0,1000.0,4,csp+hill,72.0,428.0,0,72.0,0.1313585999996576,10011,11,25,
