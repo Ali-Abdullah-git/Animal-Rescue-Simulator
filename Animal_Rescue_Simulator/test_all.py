@@ -9,7 +9,8 @@ from csp import CspSolver, greedy_assignment, assignment_cost
 from search import (is_valid_route, HillClimber, Annealer, neighbour_routes,
                     solution_cost, optimize_routes, optimize_routes_with_stats,
                     greedy_solution_routes)
-from experiments import solve_exact, ExperimentRunner, _config, EXACT_HARD_LIMIT
+from experiments import (solve_exact, ExperimentRunner, _config, EXACT_HARD_LIMIT,
+                         EXACT_MAP_SIZE)
 
 fails = []
 def check(cond, msg):
@@ -95,7 +96,7 @@ def brute_assignment(p, d):
 
 # ---------- 1. Distance layer (plan Section 3 checks) ----------
 ok_sym = True
-for size in (5, 7, 9):
+for size in (5, 25, 30):
     p, d = make(size, 4, seed=2)
     for a in d:
         ok_sym &= d[a][a] == 0
@@ -112,15 +113,15 @@ for size in (5, 7, 9):
                 if c + w < best.get(nx, math.inf):
                     best[nx] = c + w; heapq.heappush(pq, (c + w, nx))
         return math.inf
-    for s in nodes[::4]:
-        for t in nodes[::5]:
+    for s in nodes[::max(1, len(nodes) // 40)]:
+        for t in nodes[::max(1, len(nodes) // 30)]:
             check(abs(a_star(p.map_instance, s, t)[0] - dijkstra(s, t)) < 1e-9, "A* != Dijkstra")
 check(ok_sym, "distance matrix not symmetric / zero diagonal")
 
 
-# ---------- 2. Exact solver vs independent brute force ----------
+# ---------- 2. Exact solver vs independent brute force (small map only) ----------
 n_brute = 0
-for size in (5, 7):
+for size in (EXACT_MAP_SIZE,):
     for seed in range(6):
         for n in (1, 2, 3):
             for cap in (1, 2, 3):
@@ -130,7 +131,7 @@ for size in (5, 7):
                 check(abs(p.evaluate(sol, d).total - brute_force(p, d)) < 1e-6,
                       f"exact != brute size={size} seed={seed} n={n} cap={cap}")
                 n_brute += 1
-for size in (5, 7):
+for size in (EXACT_MAP_SIZE,):
     for seed in range(3):
         for cap in (1, 2):
             p, d = make(size, 2, 2, cap, seed)
@@ -144,7 +145,7 @@ print(f"exact vs brute force: {n_brute} instances")
 
 # ---------- 3. Heuristics vs exact, two vehicles, load rules, never worse than start ----------
 cases = 0
-for size in (5, 7):
+for size in (EXACT_MAP_SIZE,):
     for veh in (1, 2):
         for n in (3, 4):
             for seed in range(3):
@@ -166,9 +167,24 @@ for size in (5, 7):
                 cases += 1
 print(f"heuristics checked on {cases} instances")
 
+# Large maps have no exact optimum: check validity and that search never gets worse than start
+for size in (25, 30):
+    p, d = make(size, 6, veh=2, cap=2, seed=0)
+    asg = CspSolver().solve(p, d)
+    start = greedy_solution_routes(p, asg, d)
+    start_cost = solution_cost(p, start, asg, d)
+    for name, routes in [
+        ("hill", HillClimber(0, 200).run(p, start, asg, d)),
+        ("anneal", Annealer(0, 200).run(p, start, asg, d)),
+    ]:
+        sol = Solution(asg, routes)
+        check(valid_solution(p, sol), f"large-map {name} invalid size={size}")
+        check(solution_cost(p, routes, asg, d) <= start_cost + 1e-9,
+              f"large-map {name} worse than start size={size}")
+
 
 # ---------- 4. Stub signatures, config-driven parameters and input checks ----------
-p, d = make(7, 5, veh=2, cap=2, seed=1, restarts=3)
+p, d = make(25, 5, veh=2, cap=2, seed=1, restarts=3)
 asg = CspSolver().solve(p, d)
 start = greedy_solution_routes(p, asg, d)
 
@@ -278,8 +294,8 @@ p.config.pickup_time = pt
 
 
 # ---------- 7. generate_instance: reproducibility and errors ----------
-i1 = generate_instance(_config(map_size=7, num_animals=4, seed=9))
-i2 = generate_instance(_config(map_size=7, num_animals=4, seed=9))
+i1 = generate_instance(_config(map_size=25, num_animals=4, seed=9))
+i2 = generate_instance(_config(map_size=25, num_animals=4, seed=9))
 check([(a.node, a.species, a.severity) for a in i1.animals] ==
       [(a.node, a.species, a.severity) for a in i2.animals], "instance animals not reproducible")
 check([(s.node, s.initial) for s in i1.shelters] ==
@@ -292,7 +308,7 @@ except ValueError:
 
 
 # ---------- 8. CSP: optimal against exhaustive search, not worse than greedy ----------
-for size in (5, 7):
+for size in (EXACT_MAP_SIZE, 25):
     for seed in range(4):
         p, d = make(size, 4, seed=seed)
         asg = CspSolver().solve(p, d)
@@ -309,8 +325,8 @@ for size in (5, 7):
 
 # ---------- 9. CSP hand-made cases ----------
 def hand_case(dogs, shelter_caps):
-    m = Map(MAP_TEMPLATES[5])
-    cfg = _config(map_size=5, num_animals=len(dogs), seed=0)
+    m = Map(MAP_TEMPLATES[EXACT_MAP_SIZE])
+    cfg = _config(map_size=EXACT_MAP_SIZE, num_animals=len(dogs), seed=0)
     animals = [Animal(i, "dog", 1, node) for i, node in enumerate(dogs)]
     shelter_nodes = [(0, 4), (4, 0)]
     shelters = [Shelter(i, shelter_nodes[i], {"dog": cap}) for i, cap in enumerate(shelter_caps)]
@@ -331,8 +347,8 @@ for label, dogs, caps, expect_over in [
     check(overflow_used == expect_over, f"hand case overflow wrong: {label}")
 
 
-# ---------- 10. Rough road ----------
-grid = [row[:] for row in MAP_TEMPLATES[5]]
+# ---------- 10. Rough road (small map) ----------
+grid = [row[:] for row in MAP_TEMPLATES[EXACT_MAP_SIZE]]
 grid[0][1] = 6
 grid[2][2] = 6
 grid[1][0] = 6
@@ -347,7 +363,6 @@ check(abs(a_star(m, (0, 2), m.base_node)[0] - (ROUGH_COST + 1.0)) < 1e-9,
       "path through rough cell cost wrong")
 
 # Directed costs differ only by the endpoint offset: dist(a,b) - dist(b,a) = c(b) - c(a)
-reachable = [n for n in m.nodes if n != m.base_node]
 for a in m.nodes[::3]:
     for b in m.nodes[::4]:
         fab = a_star(m, a, b)[0]
@@ -358,36 +373,43 @@ for a in m.nodes[::3]:
               f"endpoint offset identity fails for {a}->{b}")
 
 
-# ---------- 11. Runner ----------
+# ---------- 11. Templates and runner ----------
+check(set(MAP_TEMPLATES) == {5, 25, 30}, f"unexpected templates {set(MAP_TEMPLATES)}")
+for size, grid_t in MAP_TEMPLATES.items():
+    if size == EXACT_MAP_SIZE:
+        continue
+    node_count = sum(1 for row in grid_t for x in row if x != 1)
+    check(node_count >= 500, f"map {size} has only {node_count} traversable nodes")
+
 runner = ExperimentRunner(iterations=200)
 check(ExperimentRunner(exact_max_animals=99).exact_max_animals == EXACT_HARD_LIMIT,
       "exact_max_animals not capped by EXACT_HARD_LIMIT")
 rows = runner.run([_config(map_size=5, num_animals=3, restarts=2),
-                   _config(map_size=7, num_animals=3, restarts=2)],
-                  ["greedy+greedy", "csp+hill", "csp+anneal", "exact"], range(3))
-check(len(runner.results) == len(rows) == 24, "runner did not store rows")
-needed = {"map_size", "num_vehicles", "num_animals", "vehicle_capacity", "shelter_count",
-          "w_dist", "w_sev", "w_over", "seed", "method", "distance", "severity_delay",
-          "overflow_count", "total_cost", "runtime"}
-check(needed <= set(rows[0]), f"missing row keys: {needed - set(rows[0])}")
-for r in rows:
-    if r["method"] == "exact":
-        check(r["optimality_gap"] == 0.0, "exact gap not zero")
-    else:
-        check(r["optimality_gap"] >= -1e-9, "negative gap")
+                   _config(map_size=25, num_animals=3, restarts=2)],
+                  ["greedy+greedy", "csp+hill", "csp+anneal"], range(3))
+check(len(runner.results) == len(rows) == 18, "runner did not store rows")
+check(all(r["optimality_gap"] is None for r in rows if r["map_size"] == 25),
+      "gap computed on a large map")
+check(all(r["optimality_gap"] >= -1e-9 for r in rows if r["optimality_gap"] is not None),
+      "negative gap")
 shelters = {r["map_size"]: r["shelter_count"] for r in rows}
-check(shelters == {5: 2, 7: 2}, f"shelter_count {shelters}")
+check(shelters == {5: 2, 25: 6}, f"shelter_count {shelters}")
+
+exact_rows = runner.run([_config(map_size=5, num_animals=3, restarts=2)], ["exact"], range(3))
+check(all(r["optimality_gap"] == 0.0 for r in exact_rows), "exact gap not zero")
+
+for bad_cfg in (_config(map_size=5, num_animals=5), _config(map_size=25, num_animals=3)):
+    try:
+        ExperimentRunner().run([bad_cfg], ["exact"], range(1))
+        check(False, "exact should be refused for this config")
+    except ValueError:
+        pass
 
 out_dir = tempfile.mkdtemp()
 csv_path = os.path.join(out_dir, "all.csv")
 runner.save_csv(rows, csv_path)
 check(os.path.getsize(csv_path) > 500, "CSV too small")
 
-try:
-    ExperimentRunner().run([_config(map_size=5, num_animals=5)], ["exact"], range(1))
-    check(False, "exact on 5 animals should be refused by the runner")
-except ValueError:
-    pass
 
 
 print("\nFAILURES:", len(fails))

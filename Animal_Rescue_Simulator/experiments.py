@@ -9,7 +9,7 @@ ExperimentRunner
     Runs (config, method, seed) combinations and records the Section 4 metrics.
     A method is "assignment+routing", e.g. "greedy+hill", "csp+anneal", or
     "exact". Assignment is "greedy" or "csp"; routing is "greedy", "hill" or
-    "anneal".
+    "anneal". The exact optimum is computed only on the small EXACT_MAP_SIZE map.
 
 All costs come from Problem.route_cost (through solution_cost) and Problem.evaluate.
 """
@@ -32,6 +32,9 @@ ASSIGNMENT_METHODS = ("greedy", "csp")
 
 # solve_exact is exponential in the number of animals. Larger instances are refused.
 EXACT_HARD_LIMIT = 6
+
+# The exact optimum is only computed on this map (the instructor's small-map exception).
+EXACT_MAP_SIZE = 5
 
 
 # ---------------------------------------------------------------------------
@@ -204,8 +207,8 @@ def _gap_percent(total, optimum):
 class ExperimentRunner:
     def __init__(self, iterations=1000, exact_max_animals=4):
         """iterations goes to the local search. exact_max_animals is the largest
-        instance on which the exact optimum is computed (for gaps and the "exact"
-        method). It can never exceed EXACT_HARD_LIMIT."""
+        instance on which the exact optimum is computed (only on EXACT_MAP_SIZE).
+        It can never exceed EXACT_HARD_LIMIT."""
         self.iterations = iterations
         self.exact_max_animals = min(exact_max_animals, EXACT_HARD_LIMIT)
         self.results = []
@@ -216,9 +219,13 @@ class ExperimentRunner:
         for method in methods:
             _parse_method(method)
 
-        # Refuse oversized exact runs before any computation starts
+        # Refuse invalid exact runs before any computation starts
         if EXACT in methods:
             for config in configs:
+                if config.map_size != EXACT_MAP_SIZE:
+                    raise ValueError(
+                        f"'exact' only runs on the {EXACT_MAP_SIZE}x{EXACT_MAP_SIZE} map, "
+                        f"config uses {config.map_size}")
                 if config.num_animals > self.exact_max_animals:
                     raise ValueError(
                         f"'exact' needs at most {self.exact_max_animals} animals, "
@@ -235,7 +242,7 @@ class ExperimentRunner:
                 animal_count = sum(1 for a in problem.animals if a.needs_shelter)
 
                 exact = None  # (solution, total, runtime)
-                if animal_count <= self.exact_max_animals:
+                if cfg.map_size == EXACT_MAP_SIZE and animal_count <= self.exact_max_animals:
                     start = time.perf_counter()
                     solution = solve_exact(problem, dist)
                     runtime = time.perf_counter() - start
@@ -255,7 +262,8 @@ class ExperimentRunner:
         if method == EXACT:
             if exact is None:
                 raise ValueError(
-                    f"'exact' needs at most {self.exact_max_animals} animals in the instance")
+                    f"'exact' needs the {EXACT_MAP_SIZE}x{EXACT_MAP_SIZE} map and at most "
+                    f"{self.exact_max_animals} animals in the instance")
             solution, _, runtime = exact
         else:
             start = time.perf_counter()
@@ -334,9 +342,10 @@ class ExperimentRunner:
 # ---------------------------------------------------------------------------
 
 def build_suites():
-    """Returns {name: (configs, methods, seeds)} for each comparison."""
+    """Returns {name: (configs, methods, seeds)} for each comparison.
+    The 5x5 map is the small exact-comparison map; all other suites use 25x25."""
     small = [_config(map_size=5, num_animals=4, vehicle_capacity=2),
-             _config(map_size=7, num_animals=4, vehicle_capacity=2)]
+             _config(map_size=25, num_animals=4, vehicle_capacity=2)]
     tiny = [_config(map_size=5, num_animals=3, vehicle_capacity=2),
             _config(map_size=5, num_animals=4, vehicle_capacity=2)]
 
@@ -346,19 +355,19 @@ def build_suites():
         "routing_hill_vs_anneal": (
             small, ["csp+hill", "csp+anneal"], range(5)),
         "severity_weight_on_off": (
-            [_config(map_size=7, num_animals=6, vehicle_capacity=2, w_sev=1.0),
-             _config(map_size=7, num_animals=6, vehicle_capacity=2, w_sev=0.0)],
+            [_config(map_size=25, num_animals=6, vehicle_capacity=2, w_sev=1.0),
+             _config(map_size=25, num_animals=6, vehicle_capacity=2, w_sev=0.0)],
             ["csp+hill"], range(5)),
         "weight_sensitivity_severity": (
-            [_config(map_size=7, num_animals=6, vehicle_capacity=2, w_sev=w)
+            [_config(map_size=25, num_animals=6, vehicle_capacity=2, w_sev=w)
              for w in (0.5, 1.0, 2.0, 4.0)],
             ["csp+hill"], range(3)),
         "vehicle_capacity_sweep": (
-            [_config(map_size=7, num_animals=6, vehicle_capacity=c)
+            [_config(map_size=25, num_animals=6, vehicle_capacity=c)
              for c in (1, 2, 3, 5)],
             ["csp+hill"], range(3)),
         "P2_one_vs_several_vehicles": (
-            [_config(map_size=7, num_animals=6, vehicle_capacity=2, num_vehicles=v)
+            [_config(map_size=25, num_animals=6, vehicle_capacity=2, num_vehicles=v)
              for v in (1, 2, 3)],
             ["csp+hill"], range(3)),
         "exact_optimality_gap": (
