@@ -1,3 +1,7 @@
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
 import heapq, itertools, math, os, random, tempfile
 
 from interfaces import (Event, PICKUP, DROP, RETURN, Solution, Map, Problem,
@@ -410,7 +414,62 @@ csv_path = os.path.join(out_dir, "all.csv")
 runner.save_csv(rows, csv_path)
 check(os.path.getsize(csv_path) > 500, "CSV too small")
 
+# ---------- 12. Visualizer ----------
+from distance import build_path_matrix
+from visualize import Visualizer, _timeline, _cell_cost
 
+p, d = make(25, 4, veh=2, cap=2, seed=5)
+asg = CspSolver().solve(p, d)
+routes_v = optimize_routes(p, asg, d, method="hill", iterations=100)
+sol_v = Solution(asg, routes_v)
+paths = build_path_matrix(p)
+
+# Stored paths cost exactly what the distance matrix says
+for a in paths:
+    for b in paths[a]:
+        cost = sum(_cell_cost(p.map_instance.grid, c) for c in paths[a][b][1:])
+        check(abs(cost - d[a][b]) < 1e-9, "path cost differs from distance matrix")
+
+# Animation moves at most one cell per frame
+timelines = [_timeline(p, r, sol_v.assignment, paths) for r in routes_v]
+for frames in timelines:
+    for f1, f2 in zip(frames, frames[1:]):
+        (r1, c1), (r2, c2) = f1[0], f2[0]
+        check(abs(r1 - r2) + abs(c1 - c2) <= 1, "animation jumps more than one cell")
+
+# Animated distance matches the reported distance
+animated_total = sum(t[-1][3] for t in timelines)
+check(abs(animated_total - p.evaluate(sol_v, d).distance) < 1e-9,
+      "animated distance differs from evaluate")
+
+viz = Visualizer()
+anim = viz.animate(p, sol_v)
+check(viz.frame_count == max(len(t) for t in timelines), "animation frame count wrong")
+check(anim is not None, "animate returned nothing")
+plt.close("all")
+
+for size in (5, 30):
+    p2, _ = make(size, 3, seed=1)
+    Visualizer().draw_map(p2)
+    plt.close("all")
+
+# Path lines can be turned off
+v_off = Visualizer(show_paths=False)
+ax_t = v_off.draw_map(p)
+lines_before = len(ax_t.lines)
+v_off.draw_solution(ax_t, p, sol_v)
+check(len(ax_t.lines) == lines_before, "show_paths=False still drew path lines")
+v_on = Visualizer(show_paths=True)
+ax_t2 = v_on.draw_map(p)
+before = len(ax_t2.lines)
+v_on.draw_solution(ax_t2, p, sol_v)
+check(len(ax_t2.lines) > before, "show_paths=True drew no path lines")
+plt.close("all")
+
+# Terrain is drawn as one textured image
+ax_t3 = Visualizer().draw_map(p)
+check(len(ax_t3.images) == 1, "terrain image missing")
+plt.close("all")
 
 print("\nFAILURES:", len(fails))
 for f_ in fails[:20]:
