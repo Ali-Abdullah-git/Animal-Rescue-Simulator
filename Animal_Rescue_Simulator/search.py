@@ -2,6 +2,8 @@ import math
 import random
 import time
 from interfaces import Event, PICKUP, DROP, RETURN
+
+
 def peak_load(route):
     """Largest number of animals on board at any moment (ignores validity)."""
     load = 0
@@ -13,6 +15,8 @@ def peak_load(route):
         elif event.kind == DROP:
             load -= 1
     return peak
+
+
 def is_valid_route(route, capacity):
     if not route or route[-1].kind != RETURN:
         return False
@@ -28,18 +32,24 @@ def is_valid_route(route, capacity):
             if event.animal_id not in onboard:
                 return False
             onboard.remove(event.animal_id)
-        else:  
+        else:
             return False
     return not onboard
+
+
 def _capacity_of(vehicles, idx, route):
     if vehicles and idx < len(vehicles):
         return vehicles[idx].capacity
     return peak_load(route)
+
+
 def _limit(route, capacity):
     return capacity if capacity is not None else peak_load(route)
-def neighbour_route(route, rng, capacity=None, max_tries=50):
+
+
+def neighbour_route(route, rng, max_tries, capacity=None):
     route = list(route)
-    body = route[:-1]  
+    body = route[:-1]
     n = len(body)
     if n < 2:
         return route
@@ -73,7 +83,9 @@ def neighbour_route(route, rng, capacity=None, max_tries=50):
         if not same and is_valid_route(new_route, limit):
             return new_route
     return route
-def transfer_animal(route_from, route_to, animal_id, cap_from, cap_to, rng, max_tries=30):
+
+
+def transfer_animal(route_from, route_to, animal_id, cap_from, cap_to, rng, max_tries):
     cap_from = _limit(route_from, cap_from)
     cap_to = _limit(route_to, cap_to)
     new_from = [
@@ -93,7 +105,12 @@ def transfer_animal(route_from, route_to, animal_id, cap_from, cap_to, rng, max_
         if is_valid_route(cand_to, cap_to):
             return new_from, cand_to
     return route_from, route_to
-def neighbour_routes(routes, vehicles, rng):
+
+
+def neighbour_routes(routes, problem, rng):
+    """One random move across the vehicle routes. Limits come from problem.config."""
+    vehicles = problem.vehicles
+    cfg = problem.config
     routes = [list(r) for r in routes]
     if not routes:
         return routes
@@ -111,6 +128,7 @@ def neighbour_routes(routes, vehicles, rng):
                 _capacity_of(vehicles, idx_from, route_from),
                 _capacity_of(vehicles, idx_to, route_to),
                 rng,
+                cfg.transfer_max_tries,
             )
             if new_to is not route_to:
                 routes[idx_from] = new_from
@@ -118,9 +136,12 @@ def neighbour_routes(routes, vehicles, rng):
                 return routes
     idx = rng.randrange(len(routes))
     routes[idx] = neighbour_route(
-        routes[idx], rng, capacity=_capacity_of(vehicles, idx, routes[idx])
+        routes[idx], rng, cfg.neighbour_max_tries,
+        capacity=_capacity_of(vehicles, idx, routes[idx]),
     )
     return routes
+
+
 def _build_vehicle_route(problem, assignment, dist, vehicle, animals):
     """Nearest-animal-first route for one vehicle: pick up the nearest unpicked
     animal while there is room, drop everything on board (nearest shelter
@@ -176,6 +197,8 @@ def greedy_route(problem, assignment, dist):
 
     animals = [a for a in problem.animals if a.needs_shelter]
     return _build_vehicle_route(problem, assignment, dist, problem.vehicles[0], animals)
+
+
 def check_routes(problem, routes):
     """Raises ValueError unless there is exactly one valid route per vehicle."""
     if len(routes) != len(problem.vehicles):
@@ -190,7 +213,6 @@ def solution_cost(problem, routes, assignment, dist):
 
 
 class HillClimber:
-   
     def __init__(self, seed=42, iterations=1000):
         if iterations < 0:
             raise ValueError("iterations must be zero or more.")
@@ -202,10 +224,14 @@ class HillClimber:
         self.stats["evaluations"] += 1
         return solution_cost(problem, routes, assignment, dist)
 
-    def run(self, problem, initial_routes, assignment, dist, restarts=10):
-        """Returns the best list of routes (one per vehicle) found."""
-        if restarts < 0:
+    def run(self, problem, initial_routes, assignment, dist):
+        """Returns the best list of routes (one per vehicle) found.
+        Restart count and perturbation size come from problem.config."""
+        cfg = problem.config
+        if cfg.restarts < 0:
             raise ValueError("restarts must be zero or more.")
+        if cfg.perturb_moves < 0:
+            raise ValueError("perturb_moves must be zero or more.")
 
         start = time.perf_counter()
         rng = random.Random(self.seed)
@@ -215,15 +241,15 @@ class HillClimber:
         best_overall_routes = list(initial_routes)
         best_overall_cost = self._score(problem, best_overall_routes, assignment, dist)
 
-        for restart in range(restarts):
-            if restart == 0:
-                current_routes = list(initial_routes)
-            else:
-                current_routes = neighbour_routes(initial_routes, problem.vehicles, rng)
+        for restart in range(cfg.restarts):
+            current_routes = list(initial_routes)
+            if restart > 0:
+                for _ in range(cfg.perturb_moves):
+                    current_routes = neighbour_routes(current_routes, problem, rng)
             current_cost = self._score(problem, current_routes, assignment, dist)
 
             for _ in range(self.iterations):
-                cand_routes = neighbour_routes(current_routes, problem.vehicles, rng)
+                cand_routes = neighbour_routes(current_routes, problem, rng)
                 cand_cost = self._score(problem, cand_routes, assignment, dist)
                 if cand_cost < current_cost:
                     current_routes, current_cost = cand_routes, cand_cost
@@ -247,30 +273,35 @@ class Annealer:
         self.stats["evaluations"] += 1
         return solution_cost(problem, routes, assignment, dist)
 
-    def run(self, problem, initial_routes, assignment, dist,
-            start_temp=100.0, cooling=0.95):
-        """Returns the best list of routes (one per vehicle) found."""
-        if start_temp <= 0:
+    def run(self, problem, initial_routes, assignment, dist):
+        """Returns the best list of routes (one per vehicle) found.
+        Temperature goes from config.start_temp to config.end_temp over the iterations."""
+        cfg = problem.config
+        if cfg.start_temp <= 0:
             raise ValueError("start_temp must be positive.")
-        if not 0 < cooling <= 1:
-            raise ValueError("cooling must be in (0, 1].")
+        if not 0 < cfg.end_temp <= cfg.start_temp:
+            raise ValueError("end_temp must be positive and not above start_temp.")
 
         start = time.perf_counter()
         rng = random.Random(self.seed)
         self.stats = {"evaluations": 0, "runtime": 0.0}
         check_routes(problem, initial_routes)
 
+        # After (iterations - 1) cooling steps the temperature equals end_temp
+        steps = max(self.iterations - 1, 1)
+        cooling = (cfg.end_temp / cfg.start_temp) ** (1.0 / steps)
+
         current_routes = list(initial_routes)
         current_cost = self._score(problem, current_routes, assignment, dist)
         best_routes, best_cost = current_routes, current_cost
 
-        temp = start_temp
+        temp = cfg.start_temp
         for _ in range(self.iterations):
-            cand_routes = neighbour_routes(current_routes, problem.vehicles, rng)
+            cand_routes = neighbour_routes(current_routes, problem, rng)
             cand_cost = self._score(problem, cand_routes, assignment, dist)
             delta = cand_cost - current_cost
 
-            if delta < 0 or rng.random() < math.exp(-delta / max(temp, 1e-8)):
+            if delta < 0 or rng.random() < math.exp(-delta / temp):
                 current_routes, current_cost = cand_routes, cand_cost
                 if current_cost < best_cost:
                     best_routes, best_cost = current_routes, current_cost
@@ -279,7 +310,6 @@ class Annealer:
 
         self.stats["runtime"] = time.perf_counter() - start
         return best_routes
-
 
 
 ROUTING_METHODS = ("greedy", "hill", "anneal")
@@ -306,9 +336,9 @@ def greedy_solution_routes(problem, assignment, dist):
 
 
 def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42,
-                               iterations=1000, restarts=10,
-                               start_temp=100.0, cooling=0.95):
+                               iterations=1000):
     """Returns (routes, stats). method is "greedy", "hill" or "anneal".
+    Restarts and annealing schedule come from problem.config.
     stats has evaluations, runtime, start_cost and final_cost."""
     if method not in ROUTING_METHODS:
         raise ValueError(f"Unknown method {method!r}; use one of {ROUTING_METHODS}.")
@@ -322,11 +352,9 @@ def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42
 
     if method == "hill":
         searcher = HillClimber(seed, iterations)
-        routes = searcher.run(problem, routes, assignment, dist, restarts=restarts)
     else:
         searcher = Annealer(seed, iterations)
-        routes = searcher.run(problem, routes, assignment, dist,
-                              start_temp=start_temp, cooling=cooling)
+    routes = searcher.run(problem, routes, assignment, dist)
 
     stats = dict(searcher.stats)
     stats["start_cost"] = start_cost
@@ -334,10 +362,8 @@ def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42
     return routes, stats
 
 
-def optimize_routes(problem, assignment, dist, method="hill", seed=42,
-                    iterations=1000, restarts=10):
+def optimize_routes(problem, assignment, dist, method="hill", seed=42, iterations=1000):
     """Returns one route per vehicle. See optimize_routes_with_stats."""
     routes, _ = optimize_routes_with_stats(
-        problem, assignment, dist, method=method, seed=seed,
-        iterations=iterations, restarts=restarts)
+        problem, assignment, dist, method=method, seed=seed, iterations=iterations)
     return routes

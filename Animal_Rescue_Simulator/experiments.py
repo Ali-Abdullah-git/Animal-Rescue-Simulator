@@ -24,12 +24,11 @@ from interfaces import Config, Event, PICKUP, DROP, RETURN, Solution
 from instance import generate_instance
 from distance import build_distance_matrix
 from csp import CspSolver, greedy_assignment
-from search import optimize_routes_with_stats, solution_cost
+from search import ROUTING_METHODS, optimize_routes_with_stats
 
 
 EXACT = "exact"
 ASSIGNMENT_METHODS = ("greedy", "csp")
-ROUTING_METHODS = ("greedy", "hill", "anneal")
 
 # solve_exact is exponential in the number of animals. Larger instances are refused.
 EXACT_HARD_LIMIT = 6
@@ -177,11 +176,8 @@ def solve_exact(problem, dist):
 # ---------------------------------------------------------------------------
 
 def _config(**kwargs):
-    """Config for experiments. Service times are zero because the updated team
-    plan removed them; interfaces.py still has the fields, so they are set here."""
-    settings = {"pickup_time": 0.0, "drop_time": 0.0}
-    settings.update(kwargs)
-    return Config(**settings)
+    """Config for experiments. Service times use the Config defaults."""
+    return Config(**kwargs)
 
 
 def _parse_method(method):
@@ -206,13 +202,12 @@ def _gap_percent(total, optimum):
 
 
 class ExperimentRunner:
-    def __init__(self, iterations=1000, restarts=10, exact_max_animals=4):
-        """iterations and restarts go to the local search. exact_max_animals is the
-        largest instance on which the exact optimum is computed (for gaps and the
-        "exact" method)."""
+    def __init__(self, iterations=1000, exact_max_animals=4):
+        """iterations goes to the local search. exact_max_animals is the largest
+        instance on which the exact optimum is computed (for gaps and the "exact"
+        method). It can never exceed EXACT_HARD_LIMIT."""
         self.iterations = iterations
-        self.restarts = restarts
-        self.exact_max_animals = exact_max_animals
+        self.exact_max_animals = min(exact_max_animals, EXACT_HARD_LIMIT)
         self.results = []
 
     def run(self, configs, methods, seeds):
@@ -220,6 +215,14 @@ class ExperimentRunner:
         also appends them to self.results."""
         for method in methods:
             _parse_method(method)
+
+        # Refuse oversized exact runs before any computation starts
+        if EXACT in methods:
+            for config in configs:
+                if config.num_animals > self.exact_max_animals:
+                    raise ValueError(
+                        f"'exact' needs at most {self.exact_max_animals} animals, "
+                        f"config asks for {config.num_animals}")
 
         rows = []
         for config in configs:
@@ -269,7 +272,7 @@ class ExperimentRunner:
 
             routes, search_stats = optimize_routes_with_stats(
                 problem, assignment, dist, method=route_name, seed=seed,
-                iterations=self.iterations, restarts=self.restarts)
+                iterations=self.iterations)
             runtime = time.perf_counter() - start
 
             extra["search_evaluations"] = search_stats["evaluations"]

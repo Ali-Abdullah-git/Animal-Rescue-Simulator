@@ -1,8 +1,3 @@
-import heapq
-import math
-
-from interfaces import Problem
-
 map_5x5 = [
     [2, 0, 0, 1, 3],
     [0, 1, 0, 1, 0],
