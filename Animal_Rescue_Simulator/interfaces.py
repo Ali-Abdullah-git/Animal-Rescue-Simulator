@@ -8,16 +8,20 @@ SHELTER = ReadMap["Shelter"]
 OVERFLOW = ReadMap["Overflow"]
 ROUGH_ROAD = ReadMap["Rough Road"]
 
+ROUGH_COST = 3.0
+
 PICKUP = "PICKUP"
 DROP = "DROP"
 RETURN = "RETURN"
 
 
 class Config:
-    def __init__(self, map_size=5, num_vehicles=1, capacity_mode="GENERIC", w_dist=1.0, w_sev=1.0, w_over=1000.0, seed=42, num_animals=4, vehicle_capacity=5, pickup_time=1.0, drop_time=1.0, rough_cost = 3.0):
+    def __init__(self, map_size=5, num_vehicles=1, w_dist=1.0, w_sev=1.0, w_over=1000.0,
+                 seed=42, num_animals=4, vehicle_capacity=5, pickup_time=1.0, drop_time=1.0,
+                 start_temp=100.0, end_temp=1.0, restarts=10, perturb_moves=5,
+                 neighbour_max_tries=50, transfer_max_tries=30):
         self.map_size = map_size
         self.num_vehicles = num_vehicles
-        self.capacity_mode = capacity_mode
         self.w_dist = w_dist
         self.w_sev = w_sev
         self.w_over = w_over
@@ -26,7 +30,12 @@ class Config:
         self.vehicle_capacity = vehicle_capacity
         self.pickup_time = pickup_time
         self.drop_time = drop_time
-        self.rough_cost = rough_cost
+        self.start_temp = start_temp
+        self.end_temp = end_temp
+        self.restarts = restarts
+        self.perturb_moves = perturb_moves
+        self.neighbour_max_tries = neighbour_max_tries
+        self.transfer_max_tries = transfer_max_tries
 
 
 class Map:
@@ -36,7 +45,7 @@ class Map:
         self.cols = len(self.grid[0])
         self.base_node = self._find_first(BASE)
         self.overflow_node = self._find_first(OVERFLOW)
-        
+
         self.nodes = []
         self.edges = {}
         self._build_graph()
@@ -50,7 +59,7 @@ class Map:
 
     def _get_step_cost(self, node):
         r, c = node
-        return self.rough_cost if self.grid[r][c] == ROUGH_ROAD else 1.0
+        return ROUGH_COST if self.grid[r][c] == ROUGH_ROAD else 1.0
 
     def _build_graph(self):
         for r in range(self.rows):
@@ -102,6 +111,8 @@ class Shelter:
     def place(self, animal):
         if self.is_overflow:
             return
+        if animal.species not in self.remaining_spaces:
+            raise ValueError(f"Shelter {self.id} does not accept species {animal.species!r}")
         if self.remaining_spaces[animal.species] <= 0:
             raise ValueError(f"Shelter {self.id} is full for {animal.species}")
         self.remaining_spaces[animal.species] -= 1
@@ -117,6 +128,7 @@ class Shelter:
         cloned = Shelter(self.id, self.node, self.initial, self.is_overflow)
         cloned.remaining_spaces = dict(self.remaining_spaces)
         return cloned
+
 
 class Vehicle:
     def __init__(self, id, capacity, base_node):

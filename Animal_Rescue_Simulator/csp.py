@@ -145,7 +145,8 @@ class CspSolver:
         return self.best_assignment
 
     def _search(self, overflow, distance):
-        """Assigns one animal per level and tries each shelter in its domain."""
+        """Assigns one animal per level and tries each shelter in its domain.
+        A backtrack is counted each time a value is abandoned without descending."""
         self.stats["nodes"] += 1
 
         open_ids = [aid for aid in self.animals if aid not in self.assigned]
@@ -166,6 +167,7 @@ class CspSolver:
 
             # Safety check: forward checking should already guarantee this
             if not shelter.can_accept(animal):
+                self.stats["backtracks"] += 1
                 continue
 
             new_overflow = overflow + (1 if shelter.is_overflow else 0)
@@ -186,9 +188,10 @@ class CspSolver:
             ok, removed = self.forward_check(shelter)
             if ok:
                 self._search(new_overflow, new_distance)
+            else:
+                self.stats["backtracks"] += 1
 
             self.undo(animal, shelter, removed)
-            self.stats["backtracks"] += 1
 
 
 def solve_assignment(problem, dist):

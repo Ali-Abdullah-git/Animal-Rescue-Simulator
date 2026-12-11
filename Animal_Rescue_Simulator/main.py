@@ -6,7 +6,7 @@ from search import optimize_routes
 
 
 def main():
-    config = Config(map_size=5, num_animals=4, seed=42)
+    config = Config(map_size=5, num_animals=4, num_vehicles=2, seed=42)
     problem = generate_instance(config)
     dist = build_distance_matrix(problem)
 
@@ -23,6 +23,7 @@ def main():
         return
 
     cost = problem.evaluate(solution, dist)
+    print(f"vehicles:       {len(problem.vehicles)}")
     print(f"distance:       {cost.distance}")
     print(f"severity delay: {cost.severity_delay}")
     print(f"overflow count: {cost.overflow_count}")

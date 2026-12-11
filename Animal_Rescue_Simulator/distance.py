@@ -48,3 +48,19 @@ def build_distance_matrix(problem):
             dist[a][b] = cost
             dist[b][a] = cost
     return dist
+
+def build_path_matrix(problem):
+    """path[a][b] is the list of nodes on the shortest path from a to b, both ends
+    included. Its step cost equals dist[a][b] from build_distance_matrix. Each
+    direction is searched separately, so the stored path is the one actually
+    traversed from a to b."""
+    points = points_of_interest(problem)
+    path = {p: {} for p in points}
+    for a in points:
+        for b in points:
+            if a == b:
+                path[a][b] = [a]
+            else:
+                _, nodes = a_star(problem.map_instance, a, b)
+                path[a][b] = nodes
+    return path
