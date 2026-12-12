@@ -213,12 +213,18 @@ def solution_cost(problem, routes, assignment, dist):
 
 
 class HillClimber:
+    """After run(): stats holds evaluations and runtime, history holds
+    (evaluations, best cost so far) at every improvement, and details holds the
+    move counts and the run that produced the best routes."""
+
     def __init__(self, seed=42, iterations=1000):
         if iterations < 0:
             raise ValueError("iterations must be zero or more.")
         self.seed = seed
         self.iterations = iterations
         self.stats = {"evaluations": 0, "runtime": 0.0}
+        self.history = []
+        self.details = {}
 
     def _score(self, problem, routes, assignment, dist):
         self.stats["evaluations"] += 1
@@ -236,14 +242,20 @@ class HillClimber:
         start = time.perf_counter()
         rng = random.Random(self.seed)
         self.stats = {"evaluations": 0, "runtime": 0.0}
+        self.history = []
         check_routes(problem, initial_routes)
 
-        best_overall_routes = list(initial_routes)
-        best_overall_cost = self._score(problem, best_overall_routes, assignment, dist)
+        best_routes = list(initial_routes)
+        best_cost = self._score(problem, best_routes, assignment, dist)
+        self.history.append((self.stats["evaluations"], best_cost))
 
-        for restart in range(cfg.restarts):
+        runs = cfg.restarts
+        improving_moves = 0
+        best_run = 0  # 0 = no run beat the starting routes
+
+        for run in range(runs):
             current_routes = list(initial_routes)
-            if restart > 0:
+            if run > 0:
                 for _ in range(cfg.perturb_moves):
                     current_routes = neighbour_routes(current_routes, problem, rng)
             current_cost = self._score(problem, current_routes, assignment, dist)
@@ -253,21 +265,37 @@ class HillClimber:
                 cand_cost = self._score(problem, cand_routes, assignment, dist)
                 if cand_cost < current_cost:
                     current_routes, current_cost = cand_routes, cand_cost
+                    improving_moves += 1
+                    if current_cost < best_cost:
+                        best_routes, best_cost = current_routes, current_cost
+                        best_run = run + 1
+                        self.history.append((self.stats["evaluations"], best_cost))
 
-            if current_cost < best_overall_cost:
-                best_overall_routes, best_overall_cost = current_routes, current_cost
-
+        self.details = {
+            "restarts": runs,
+            "iterations": self.iterations,
+            "perturb_moves": cfg.perturb_moves,
+            "moves_tried": runs * self.iterations,
+            "improving_moves": improving_moves,
+            "best_run": best_run,
+        }
         self.stats["runtime"] = time.perf_counter() - start
-        return best_overall_routes
+        return best_routes
 
 
 class Annealer:
+    """After run(): stats holds evaluations and runtime, history holds
+    (evaluations, best cost so far) at every new best, and details holds the
+    acceptance counts and the temperature schedule."""
+
     def __init__(self, seed=42, iterations=1000):
         if iterations < 0:
             raise ValueError("iterations must be zero or more.")
         self.seed = seed
         self.iterations = iterations
         self.stats = {"evaluations": 0, "runtime": 0.0}
+        self.history = []
+        self.details = {}
 
     def _score(self, problem, routes, assignment, dist):
         self.stats["evaluations"] += 1
@@ -285,6 +313,7 @@ class Annealer:
         start = time.perf_counter()
         rng = random.Random(self.seed)
         self.stats = {"evaluations": 0, "runtime": 0.0}
+        self.history = []
         check_routes(problem, initial_routes)
 
         # After (iterations - 1) cooling steps the temperature equals end_temp
@@ -294,20 +323,42 @@ class Annealer:
         current_routes = list(initial_routes)
         current_cost = self._score(problem, current_routes, assignment, dist)
         best_routes, best_cost = current_routes, current_cost
+        self.history.append((self.stats["evaluations"], best_cost))
 
         temp = cfg.start_temp
-        for _ in range(self.iterations):
+        accepted = improving = equal_or_worse = 0
+        best_step = 0  # 0 = the starting routes stayed best
+        for step in range(self.iterations):
             cand_routes = neighbour_routes(current_routes, problem, rng)
             cand_cost = self._score(problem, cand_routes, assignment, dist)
             delta = cand_cost - current_cost
 
             if delta < 0 or rng.random() < math.exp(-delta / temp):
+                accepted += 1
+                if delta < 0:
+                    improving += 1
+                else:
+                    equal_or_worse += 1
                 current_routes, current_cost = cand_routes, cand_cost
                 if current_cost < best_cost:
                     best_routes, best_cost = current_routes, current_cost
+                    best_step = step + 1
+                    self.history.append((self.stats["evaluations"], best_cost))
 
             temp *= cooling
 
+        iters = self.iterations
+        self.details = {
+            "steps": iters,
+            "accepted": accepted,
+            "improving": improving,
+            "equal_or_worse": equal_or_worse,
+            "acceptance_rate": accepted / iters if iters else 0.0,
+            "start_temp": cfg.start_temp,
+            "end_temp": cfg.end_temp,
+            "final_temp": temp,
+            "best_step": best_step,
+        }
         self.stats["runtime"] = time.perf_counter() - start
         return best_routes
 
@@ -339,7 +390,10 @@ def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42
                                iterations=1000):
     """Returns (routes, stats). method is "greedy", "hill" or "anneal".
     Restarts and annealing schedule come from problem.config.
-    stats has evaluations, runtime, start_cost and final_cost."""
+    stats has: method, evaluations, runtime (search only), start_cost, final_cost
+    (route cost: distance times w_dist plus severity delay times w_sev, no overflow fee),
+    iterations, history (evaluations, best cost) pairs, and details (search-specific
+    counts; empty for greedy)."""
     if method not in ROUTING_METHODS:
         raise ValueError(f"Unknown method {method!r}; use one of {ROUTING_METHODS}.")
 
@@ -347,8 +401,9 @@ def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42
     start_cost = solution_cost(problem, routes, assignment, dist)
 
     if method == "greedy":
-        return routes, {"evaluations": 0, "runtime": 0.0,
-                        "start_cost": start_cost, "final_cost": start_cost}
+        return routes, {"method": method, "evaluations": 0, "runtime": 0.0,
+                        "start_cost": start_cost, "final_cost": start_cost,
+                        "iterations": 0, "history": [], "details": {}}
 
     if method == "hill":
         searcher = HillClimber(seed, iterations)
@@ -357,8 +412,14 @@ def optimize_routes_with_stats(problem, assignment, dist, method="hill", seed=42
     routes = searcher.run(problem, routes, assignment, dist)
 
     stats = dict(searcher.stats)
-    stats["start_cost"] = start_cost
-    stats["final_cost"] = solution_cost(problem, routes, assignment, dist)
+    stats.update({
+        "method": method,
+        "iterations": iterations,
+        "start_cost": start_cost,
+        "final_cost": solution_cost(problem, routes, assignment, dist),
+        "history": list(searcher.history),
+        "details": dict(searcher.details),
+    })
     return routes, stats
 
 

@@ -1,3 +1,28 @@
+"""
+Test suite for the Animal Rescue Planner.
+
+Run with:  python test_all.py
+The last line reads "FAILURES: 0" when every check passes. Otherwise each
+failing check is listed after that line.
+
+Sections
+  1   distance layer (A* against Dijkstra, symmetry)
+  2   exact solver against brute force (tiny map)
+  3   heuristics against the exact optimum, load rules, never worse than start
+  4   stub signatures, config-driven parameters, input checks
+  5   edge cases
+  6   service-time walk trace
+  7   generate_instance reproducibility and errors
+  8   CSP optimality against exhaustive search, and against greedy
+  9   CSP hand-made cases
+  10  rough road costs
+  11  map templates and the experiment runner
+  12  visualizer timelines and search-tree totals
+  12b search tree: totals and the green path against the solver
+  12c legend, link and tree styles (headless, no display needed)
+  12d windows (skipped when there is no display)
+"""
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -414,7 +439,8 @@ csv_path = os.path.join(out_dir, "all.csv")
 runner.save_csv(rows, csv_path)
 check(os.path.getsize(csv_path) > 500, "CSV too small")
 
-# ---------- 12. Visualizer: timeline checks, then windows if a display exists ----------
+
+# ---------- 12. Visualizer: timeline checks ----------
 from distance import build_path_matrix
 from visualize import Visualizer, _timeline, _cell_cost
 
@@ -442,7 +468,101 @@ animated_total = sum(t[-1][3] for t in timelines)
 check(abs(animated_total - p.evaluate(sol_v, d).distance) < 1e-9,
       "animated distance differs from evaluate")
 
-# Window checks need a display, so they are skipped when there is none
+
+# ---------- 12b. Search tree: totals and the green path must match the solver ----------
+from search_tree import SearchTree
+
+trace_t = []
+solver_t = CspSolver()
+solver_t.solve(p, d, trace=trace_t)
+tree_t = SearchTree(trace_t)
+styles_end, cnt_end = tree_t.snapshot(len(trace_t))
+st_t = solver_t.stats
+n_animals_t = sum(1 for a in p.animals if a.needs_shelter)
+check(not tree_t.truncated, "search tree truncated on a small instance")
+check(cnt_end["tries"] == st_t["tries"], "search tree tries differ from solver stats")
+check(cnt_end["dead"] == st_t["wipeouts"], "search tree dead ends differ from wipeouts")
+check(cnt_end["pruned"] == st_t["bound_prunes"], "search tree pruned differ from bound_prunes")
+check(cnt_end["rejected"] == st_t["backtracks"] - st_t["bound_prunes"] - st_t["wipeouts"],
+      "search tree refusals differ from safety rejects")
+check(cnt_end["solutions"] == st_t["solutions"], "search tree solutions differ")
+check(cnt_end["deepest"] <= n_animals_t, "search tree deeper than the number of animals")
+check(all(s not in ("path", "trying") for s in styles_end),
+      "search tree still shows a branch after the search ended")
+
+_, links_t, _ = tree_t.full_snapshot(len(trace_t))
+best_t = tree_t.solution_nodes[-1] if tree_t.solution_nodes else None
+check(best_t is not None and best_t.depth == n_animals_t,
+      "best complete assignment does not place every animal")
+check(sum(1 for s in links_t.values() if s == "complete") == (best_t.depth if best_t else -1),
+      "green path length differs from the best solution's depth")
+
+g_trace = []
+greedy_assignment(p, d, trace=g_trace)
+tree_g = SearchTree(g_trace)
+styles_g, _ = tree_g.snapshot(len(g_trace))
+_, links_g, _ = tree_g.full_snapshot(len(g_trace))
+check(tree_g.tries == 0 and all(len(n.children) <= 1 for n in tree_g.nodes),
+      "greedy search tree is not a single path")
+check(sum(1 for s in links_g.values() if s == "complete") == n_animals_t,
+      "greedy final path is not fully green")
+check(sum(1 for s in styles_g if s == "path") == 0,
+      "greedy search tree still shows an orange branch after it finished")
+
+
+# ---------- 12c. Legend, link and tree styles (headless, no display needed) ----------
+from visualize import (LEGEND_ITEMS, TREE_COLORS, TREE_DOT_LEGEND, TREE_LINE_LEGEND,
+                       TREE_W, TREE_H, TRY_COLOR, LINK_HALO, link_pens, _legend_icon)
+from search_tree import TreeCanvas as _ProbeTreeCanvas
+
+
+class _StubCanvas:
+    """Accepts every canvas call and records nothing. Enough to build legend icons
+    and to lay out a tree without a window."""
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: 1
+
+
+stub = _StubCanvas()
+map_kinds = {"base", "shelter", "overflow", "vehicle", "assigned", "trying",
+             "badge_empty", "badge_ok", "badge_full",
+             "dog", "cat", "bird", "road", "rough", "wall"}
+legend_kinds = {kind for kind, _text in LEGEND_ITEMS}
+check(legend_kinds == map_kinds,
+      f"legend kinds differ from the kinds the map draws: {legend_kinds ^ map_kinds}")
+for kind in legend_kinds:
+    try:
+        _legend_icon(stub, kind, 14, 9)
+    except Exception as err:
+        check(False, f"legend icon failed for {kind}: {err}")
+
+pens = link_pens(2)
+check(pens["assigned"]["dash"] is None, "assigned links must be solid")
+check(pens["trying"]["dash"] is not None, "trying links must be dashed")
+check(pens["trying"]["fill"] == TRY_COLOR, "trying link colour is not TRY_COLOR")
+check(pens["assigned"]["fill"] != TRY_COLOR, "assigned and trying links share a colour")
+check(all(p_["halo"] > p_["line"] for p_ in pens.values()),
+      "every link halo must be wider than its line")
+check(LINK_HALO != pens["assigned"]["fill"], "link halo is the same colour as the link")
+
+probe_tree = SearchTree([])
+probe = _ProbeTreeCanvas(stub, probe_tree, TREE_COLORS, TREE_W, TREE_H, label_font=None)
+for key, _text, color, _hollow in TREE_DOT_LEGEND:
+    check(color in TREE_COLORS.values(), f"tree dot legend colour for {key} is not in TREE_COLORS")
+    try:
+        probe._look(key)
+    except KeyError:
+        check(False, f"tree dot legend key {key!r} is not a style TreeCanvas can draw")
+for key, _text, color, width in TREE_LINE_LEGEND:
+    check(color in TREE_COLORS.values(), f"tree line legend colour for {key} is not in TREE_COLORS")
+    check(width in (1, 2), f"tree line legend width for {key} is not one TreeCanvas uses")
+
+probe_links = {"edge", "path", "complete", "faded"}
+check(probe_links == {key for key, *_ in TREE_LINE_LEGEND},
+      "tree line legend does not list every link style")
+
+
+# ---------- 12d. Window checks (need a display; skipped when there is none) ----------
 try:
     viz = Visualizer()
     win = viz.animate(p, sol_v, dist=d)
@@ -456,3 +576,73 @@ try:
         win2._close()
 except Exception as err:
     print("visualizer window checks skipped:", err)
+
+# ---------- 12e. Zoom: board geometry and anchoring (pure functions, headless) ----------
+from visualize import (fit_cell_for, board_layout, step_cell, zoom_max_cell,
+                       anchored_scroll, BOARD_PAD_X, BOARD_PAD_TOP, BOARD_PAD_BOTTOM,
+                       MIN_CELL_PX)
+
+for cols, rows, cw, ch in [(5, 5, 900, 700), (25, 25, 900, 700),
+                           (30, 30, 640, 480), (30, 30, 1400, 900)]:
+    fit = fit_cell_for(cw, ch, cols, rows)
+    avail_w = cw - 2 * BOARD_PAD_X
+    avail_h = ch - BOARD_PAD_TOP - BOARD_PAD_BOTTOM
+    check(fit >= MIN_CELL_PX, f"fit cell below minimum for {cols}x{rows}")
+    check(fit * cols <= avail_w and fit * rows <= avail_h,
+          f"fit cell does not fit the board for {cols}x{rows} in {cw}x{ch}")
+    if fit > MIN_CELL_PX:
+        check((fit + 1) * cols > avail_w or (fit + 1) * rows > avail_h,
+              f"fit cell is not the largest that fits for {cols}x{rows}")
+
+    for cell in (fit, fit + 7):
+        ox, oy, width, height = board_layout(cw, ch, cols, rows, cell)
+        map_w, map_h = cols * cell, rows * cell
+        check(ox >= 0 and oy >= 0 and ox + map_w <= width and oy + map_h <= height,
+              f"map not inside its scroll area ({cols}x{rows}, cell {cell})")
+        if map_w + 2 * BOARD_PAD_X <= cw:
+            check(width == cw and abs(ox - (cw - ox - map_w)) <= 1,
+                  f"map not centred horizontally ({cols}x{rows}, cell {cell})")
+        else:
+            check(width == map_w + 2 * BOARD_PAD_X and ox == BOARD_PAD_X,
+                  f"zoomed map not padded horizontally ({cols}x{rows}, cell {cell})")
+        if map_h + BOARD_PAD_TOP + BOARD_PAD_BOTTOM <= ch:
+            check(height == ch and abs((oy - BOARD_PAD_TOP)
+                                       - (ch - BOARD_PAD_BOTTOM - (oy + map_h))) <= 1,
+                  f"map not centred vertically ({cols}x{rows}, cell {cell})")
+        else:
+            check(height == map_h + BOARD_PAD_TOP + BOARD_PAD_BOTTOM and oy == BOARD_PAD_TOP,
+                  f"zoomed map not padded vertically ({cols}x{rows}, cell {cell})")
+
+check(fit_cell_for(900, 700, 5, 5, limit=20) == 20, "--cell-size limit ignored")
+
+for fit in (12, 26, 40):
+    maximum = zoom_max_cell(fit)
+    check(maximum >= fit, f"zoom maximum below fit for fit {fit}")
+    c = fit
+    for _ in range(40):
+        nxt = step_cell(c, 1, fit, maximum)
+        check(c <= nxt <= maximum, f"zoom in out of range from {c} (fit {fit})")
+        c = nxt
+    check(c == maximum, f"zoom in does not reach the maximum (fit {fit})")
+    for _ in range(60):
+        nxt = step_cell(c, -1, fit, maximum)
+        check(fit <= nxt <= c, f"zoom out out of range from {c} (fit {fit})")
+        c = nxt
+    check(c == fit, f"zoom out does not return to fit (fit {fit})")
+    check(step_cell(fit, -1, fit, maximum) == fit, f"zoom out below fit (fit {fit})")
+
+ox, cell, u, anchor, cw, content = 26, 40, 3.5, 100, 400, 1000
+left = anchored_scroll(ox, cell, u, anchor, cw, content)
+check(abs((left + anchor - ox) / cell - u) < 1e-9,
+      "zoom anchor does not stay on the same map point")
+check(anchored_scroll(ox, cell, u, anchor, 400, 400) == 0.0,
+      "content that fits is scrolled")
+check(anchored_scroll(26, 40, 0.0, 380, 400, 1000) == 0.0,
+      "scroll is not clamped at the left edge")
+check(anchored_scroll(26, 40, 24.5, 100, 400, 1000) == 600.0,
+      "scroll is not clamped at the right edge")
+
+# ---------- Summary ----------
+print(f"FAILURES: {len(fails)}")
+for message in fails:
+    print(" -", message)

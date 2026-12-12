@@ -2,33 +2,54 @@
 Visualizer: a two-phase animation of one run, drawn on a Tk canvas.
 
 Phase 1 (assignment) replays how the shelter assignment was made. For the CSP
-solver, each decision is shown: a dashed orange link to the shelter being tried,
-a solid link once the placement is kept, and no link once it is undone
-(backtrack). Greedy is replayed with its placements only. Links are straight
-lines, not road routes.
+solver each decision is shown on the map: a dashed orange link to the shelter
+being tried, a solid link once the placement is kept, and no link once it is
+undone (backtrack). Pruned placements and dead ends are shown as steps of their
+own. Greedy is replayed with its placements only. Links are straight curves,
+not road routes.
+
+Alongside phase 1 the side panel shows a search tree (search_tree.py). Every
+dot is one placement the solver tried, columns are search depth, the orange
+branch is being explored, undone branches are grey, and the green path leads to
+the best complete assignment. The tree is rebuilt from the same trace as the
+replay, so its totals match the solver's statistics.
+
+Map badges count the animals held by each shelter: placed so far in phase 1,
+delivered so far in phase 2. The Now card says which.
 
 Phase 2 (routing) drives the vans along their routes on the stored A* paths,
 one cell per frame. Picked-up animals ride in the van, and delivered animals
 are counted at their shelter. Each van turns to face the way it is moving.
 
-Symbols (animals, houses, the base star) come from icons.py, the same module
-the launcher uses, so both windows look the same.
+Zoom (the bar above the map):
+  Mouse wheel        zoom in or out, centred on the pointer
+  Shift + wheel      pan sideways
+  Drag               pan when the map is larger than the board
+  Double-click, 0    fit the whole map in the board again
+  + and - keys       step the zoom in and out
+Fit is the largest size that shows the whole map. --cell-size caps Fit only;
+zoom can go past it.
 
-Layout: the map takes the room the window leaves. The side panel scrolls on
-its own with a dark scrollbar. The frame-delay control is a dark slider.
-Each shelter shows a house and a small count badge. Shelter names are listed
-in the Shelters table, so the map stays uncluttered.
+Symbols (animals, houses, the base star) come from icons.py, the same module
+the launcher uses, so both windows look the same. Link styles come from
+link_pens(), which the map and the legend both use, so they always agree.
+
+This file also holds the run options: the settings of one run, the code that
+turns them into a problem, and the command line that the launcher builds.
 
 Controls (also shown under the map):
   Space          play or pause (after the end, replays)
   Left / Right   step back or forward one frame (this pauses playback)
   R              restart
+  + / -, 0       zoom in, zoom out, fit
   F11            toggle fullscreen; Escape leaves fullscreen
 After the animation finishes, any other key closes the window.
 """
 
 import argparse
 import math
+import random
+import re
 import sys
 import time
 import tkinter as tk
@@ -37,9 +58,14 @@ import tkinter.font as tkfont
 from interfaces import (ROAD, WALL, BASE, SHELTER, OVERFLOW, ROUGH_ROAD,
                         ROUGH_COST, PICKUP, DROP, RETURN, Config, Solution)
 from distance import build_distance_matrix, build_path_matrix
-from csp import TRACE_TRY, TRACE_ASSIGN, TRACE_REJECT, TRACE_UNDO, TRACE_SOLUTION
+from instance import generate_instance
+from search import ROUTING_METHODS, optimize_routes_with_stats
+from csp import (CspSolver, greedy_assignment, TRACE_TRY, TRACE_ASSIGN,
+                 TRACE_PRUNE, TRACE_WIPEOUT, TRACE_REJECT, TRACE_UNDO,
+                 TRACE_SOLUTION)
 from icons import (SPECIES_COLORS, ICON_OUTLINE, BASE_FILL, SHELTER_FILL,
                    OVERFLOW_FILL, draw_paw, draw_house, draw_star)
+from search_tree import SearchTree, TreeCanvas
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +126,6 @@ SHELTER_TILE_EDGE = "#3fa86c"
 OVERFLOW_TILE = "#e5daf7"
 OVERFLOW_TILE_EDGE = "#8f6fd0"
 
-LEGEND_TILE_EDGE = "#5b6b7e"
-LEGEND_LINK = "#9fb3c8"
-
 CELL_FACES = {ROAD: ROAD_FACE, ROUGH_ROAD: ROUGH_FACE, WALL: WALL_FACE,
               BASE: BASE_TILE, SHELTER: SHELTER_TILE, OVERFLOW: OVERFLOW_TILE}
 CELL_EDGES = {ROAD: ROAD_EDGE, ROUGH_ROAD: ROUGH_EDGE, WALL: WALL_EDGE,
@@ -113,16 +136,59 @@ VEHICLE_COLORS = ["#e8473f", "#2f80ed", "#18a57a", "#8e5cf0", "#f2a50c", "#0fb5c
 LINK_COLOR = "#1b2735"          # kept assignment link
 LINK_HALO = "#f4faf0"           # light outline under links, so they show on roads and walls
 TRY_COLOR = ACCENT              # the placement being tried
-CHIP_EMPTY = "#2a3442"          # count badge for a shelter with no animals
+CHIP_EMPTY = "#2a3442"          # count badge for a shelter holding nothing
 CHIP_EMPTY_TEXT = "#90a1b5"
 CHIP_FULL_TEXT = "#06241a"      # badge text when the shelter holds animals
 
+# Search-tree colours (see search_tree.py)
+TREE_COLORS = {
+    "bg": TRACK, "root": "#6cc0ff", "trying": ACCENT, "path": ACCENT,
+    "faded": "#55657d", "dead": "#ff6b6b", "good": GOOD, "muted": MUTED,
+    "edge": "#3d4f6b", "guide": "#1b2634",
+}
+TREE_W = 344                    # search tree canvas size, in pixels
+TREE_H = 270
+
+# Legend entries for the search tree dots. A hollow dot is drawn with an outline,
+# a solid dot with a fill, as TreeCanvas draws them.
+TREE_DOT_LEGEND = (
+    # key, label, colour, hollow
+    ("root", "Start", TREE_COLORS["root"], False),
+    ("trying", "Trying now", TREE_COLORS["trying"], True),
+    ("path", "Current branch", TREE_COLORS["path"], False),
+    ("faded", "Undone branch", TREE_COLORS["faded"], False),
+    ("dead", "Dead end", TREE_COLORS["dead"], False),
+    ("pruned", "Pruned by bound", TREE_COLORS["muted"], True),
+    ("rejected", "Refused", TREE_COLORS["dead"], True),
+    ("solution", "Complete assignment", TREE_COLORS["good"], False),
+)
+# Legend entries for the search-tree links: colour and width as TreeCanvas draws them
+TREE_LINE_LEGEND = (
+    # key, label, colour, width
+    ("edge", "Placement link", TREE_COLORS["edge"], 1),
+    ("path", "Current branch", TREE_COLORS["path"], 2),
+    ("complete", "Complete path", TREE_COLORS["good"], 2),
+    ("faded", "Undone branch", TREE_COLORS["faded"], 1),
+)
+
+LEGEND_COLS = 6
 LEGEND_ITEMS = (
     ("base", "Base"), ("shelter", "Shelter"), ("overflow", "Overflow"),
-    ("vehicle", "Van"), ("assigned", "Assigned"), ("trying", "Trying"),
+    ("vehicle", "Van"), ("assigned", "Assigned link"), ("trying", "Trying link"),
+    ("badge_empty", "Nothing held"), ("badge_ok", "Holding"), ("badge_full", "Full"),
     ("dog", "Dog"), ("cat", "Cat"), ("bird", "Bird"),
     ("road", "Road"), ("rough", "Rough road"), ("wall", "Wall"),
 )
+
+
+def link_pens(base):
+    """Line and halo widths, and the dash, for each kind of assignment link.
+    The map and the legend both call this, so they always draw the same style.
+    `base` is the line width of an assigned link, in pixels."""
+    return {
+        "assigned": {"line": base, "halo": base + 3, "fill": LINK_COLOR, "dash": None},
+        "trying": {"line": base + 1, "halo": base + 4, "fill": TRY_COLOR, "dash": (6, 4)},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -153,13 +219,89 @@ DELAY_MAX = 3000
 DELAY_STEP = 10
 TICK_MS = 10                    # how often the clock is checked
 RELAYOUT_MS = 30                # debounce for window resizes
-ROUTING_SUBTITLE = "Hill climbing with random restarts"
+ROUTING_TITLES = {
+    "hill": "Hill climbing with random restarts",
+    "anneal": "Simulated annealing",
+    "greedy": "Greedy routes, no search",
+}
+
+# Zoom. Each step multiplies the cell size by ZOOM_STEP. Zoom never goes above
+# the larger of MAX_CELL_PX and ZOOM_FIT_MULT times the Fit size.
+ZOOM_STEP = 1.25
+MAX_CELL_PX = 56
+ZOOM_FIT_MULT = 3.0
+ZOOM_IN_KEYS = ("plus", "equal", "KP_Add")
+ZOOM_OUT_KEYS = ("minus", "KP_Subtract")
+FIT_KEYS = ("0", "KP_0")
+
+# Fixed heights for text that changes while the animation plays. A box with a
+# fixed height never changes the layout, so the panel cannot jump.
+NOW_NOTE_PX = 84                # note under "Now": room for four lines
+TREE_NOTE_PX = 104              # note above the search tree: room for five lines
 
 ASSIGN_MAX_FRAMES = 150         # longest phase 1 in frames; longer traces are sampled evenly
 ASSIGN_HOLD_FRAMES = 6          # frames that keep the final assignment on screen
 
-PX_PER_INCH = 96                # converts --cell-size (inches) to pixels
-MIN_CELL_PX = 6
+
+# ---------------------------------------------------------------------------
+# Board geometry. These functions are pure (no Tk), so the window and the
+# tests use exactly the same numbers.
+# ---------------------------------------------------------------------------
+
+def fit_cell_for(cw, ch, cols, rows, limit=None):
+    """The largest whole-pixel cell that shows the whole map inside a cw x ch
+    board. `limit`, when given, caps the result (the --cell-size option)."""
+    avail_w = cw - 2 * BOARD_PAD_X
+    avail_h = ch - BOARD_PAD_TOP - BOARD_PAD_BOTTOM
+    cell = max(MIN_CELL_PX, int(min(avail_w // cols, avail_h // rows)))
+    if limit is not None:
+        cell = min(cell, limit)
+    return cell
+
+
+def board_layout(cw, ch, cols, rows, cell):
+    """Where the map sits inside the board, and the size of the scrollable area.
+    Returns (ox, oy, width, height). When the map fits, it is centred and the
+    area is exactly the board. When it is larger, the area grows and the map sits
+    at the padding, so it can be panned."""
+    map_w = cols * cell
+    map_h = rows * cell
+    need_w = map_w + 2 * BOARD_PAD_X
+    need_h = map_h + BOARD_PAD_TOP + BOARD_PAD_BOTTOM
+    if need_w <= cw:
+        ox, width = (cw - map_w) // 2, cw
+    else:
+        ox, width = BOARD_PAD_X, need_w
+    if need_h <= ch:
+        oy, height = BOARD_PAD_TOP + (ch - need_h) // 2, ch
+    else:
+        oy, height = BOARD_PAD_TOP, need_h
+    return ox, oy, width, height
+
+
+def zoom_max_cell(fit):
+    """The largest cell size zoom may reach for a given Fit size."""
+    return max(MAX_CELL_PX, int(fit * ZOOM_FIT_MULT))
+
+
+def step_cell(cell, direction, fit, maximum):
+    """The cell size one zoom step away: bigger when direction > 0, smaller
+    otherwise. Always moves by at least one pixel and stays between fit and
+    maximum."""
+    if direction > 0:
+        new = max(cell + 1, round(cell * ZOOM_STEP))
+    else:
+        new = min(cell - 1, round(cell / ZOOM_STEP))
+    return max(fit, min(maximum, new))
+
+
+def anchored_scroll(origin, cell, cells_under, anchor, canvas_size, content_size):
+    """The scroll offset (in pixels) that keeps the map point `cells_under` cells
+    from the origin at screen position `anchor`. The offset is clamped so the
+    view never leaves the scrollable area."""
+    left = origin + cells_under * cell - anchor
+    return min(max(0.0, left), max(0.0, content_size - canvas_size))
+
 
 # ---------------------------------------------------------------------------
 # Fonts: Bahnschrift for display text, Segoe UI for body text. Both fall back
@@ -193,10 +335,12 @@ def body_font(size, weight="normal"):
 # ---------------------------------------------------------------------------
 
 def _accept_text(shelter):
-    """'dog:2 cat:1' for a real shelter, 'all species' for the overflow site."""
+    """'dog:2 cat:1' for a real shelter (species with zero capacity are left out),
+    'all species' for the overflow site, 'none' for a shelter that takes nothing."""
     if shelter.is_overflow:
         return "all species"
-    return " ".join(f"{sp}:{cap}" for sp, cap in sorted(shelter.initial.items()))
+    parts = [f"{sp}:{cap}" for sp, cap in sorted(shelter.initial.items()) if cap > 0]
+    return " ".join(parts) or "none"
 
 
 def _shelter_name(shelter):
@@ -286,6 +430,7 @@ def _assignment_frames(problem, trace, final_assignment, max_frames):
         undone     number of TRACE_UNDO records so far
         best       (overflow, distance) of the best complete assignment so far, or None
         note       text describing the step
+        pos        number of trace records replayed so far (for the search tree)
     Long traces are sampled evenly. The last state is always the returned
     final assignment, because the search itself ends with every placement undone."""
     n = len(trace)
@@ -311,9 +456,17 @@ def _assignment_frames(problem, trace, final_assignment, max_frames):
             committed[aid] = sid
             tentative = None
             note = f"Placed {_describe(problem, aid, sid)}"
+        elif kind == TRACE_PRUNE:
+            tentative = None
+            note = (f"Pruned {_describe(problem, aid, sid)}: "
+                    f"cannot beat the best assignment so far")
         elif kind == TRACE_REJECT:
             tentative = None
             note = f"Refused {_describe(problem, aid, sid)}"
+        elif kind == TRACE_WIPEOUT:
+            tentative = None
+            note = (f"Dead end after {_describe(problem, aid, sid)}: "
+                    f"another animal has no shelter left")
         elif kind == TRACE_UNDO:
             committed.pop(aid, None)
             tentative = None
@@ -328,11 +481,11 @@ def _assignment_frames(problem, trace, final_assignment, max_frames):
         if index in keep:
             states.append({"committed": dict(committed), "tentative": tentative,
                            "tries": tries, "undone": undone, "best": best,
-                           "note": note})
+                           "note": note, "pos": index + 1})
 
     states.append({"committed": dict(final_assignment), "tentative": None,
                    "tries": tries, "undone": undone, "best": best,
-                   "note": "Final assignment"})
+                   "note": "Final assignment", "pos": n})
     return states
 
 
@@ -340,10 +493,14 @@ def _assignment_frames(problem, trace, final_assignment, max_frames):
 # Canvas drawing helpers
 # ---------------------------------------------------------------------------
 
+def _rrect_pts(x1, y1, x2, y2, r):
+    """Flat coordinate list for a rounded rectangle drawn as a smooth polygon."""
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
 def round_rect(canvas, x1, y1, x2, y2, r, **kw):
-    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
-           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-    return canvas.create_polygon(pts, smooth=True, **kw)
+    return canvas.create_polygon(_rrect_pts(x1, y1, x2, y2, r), smooth=True, **kw)
 
 
 def _flat(points, cx, cy, s):
@@ -419,7 +576,32 @@ class _Van:
 
 
 def _legend_icon(canvas, kind, x, y):
-    if kind == "base":
+    """Draws one legend symbol centred on (x, y). Links, terrain and badges are
+    drawn the way the map draws them, so the legend and the map always agree."""
+    if kind in ("assigned", "trying"):
+        # A link is shown on a road tile, as it appears on the map
+        canvas.create_rectangle(x - 13, y - 7, x + 13, y + 7,
+                                fill=ROAD_FACE, outline=ROAD_EDGE)
+        pen = link_pens(2)[kind]
+        canvas.create_line(x - 10, y, x + 10, y, fill=LINK_HALO,
+                           width=pen["halo"], capstyle="round")
+        extra = {} if pen["dash"] is None else {"dash": pen["dash"]}
+        canvas.create_line(x - 10, y, x + 10, y, fill=pen["fill"],
+                           width=pen["line"], capstyle="round", **extra)
+    elif kind in ("road", "rough", "wall"):
+        code = {"road": ROAD, "rough": ROUGH_ROAD, "wall": WALL}[kind]
+        canvas.create_rectangle(x - 11, y - 6, x + 11, y + 6,
+                                fill=CELL_FACES[code], outline=CELL_EDGES[code])
+    elif kind in ("badge_empty", "badge_ok", "badge_full"):
+        fill, ink, text = {
+            "badge_empty": (CHIP_EMPTY, CHIP_EMPTY_TEXT, "0"),
+            "badge_ok": (GOOD, CHIP_FULL_TEXT, "2"),
+            "badge_full": (FULL, CHIP_FULL_TEXT, "3"),
+        }[kind]
+        canvas.create_oval(x - 7, y - 7, x + 7, y + 7, fill=fill,
+                           outline=ICON_OUTLINE, width=1)
+        canvas.create_text(x, y, text=text, fill=ink, font=body_font(7, "bold"))
+    elif kind == "base":
         draw_star(canvas, x, y, 9, BASE_FILL)
     elif kind == "shelter":
         draw_house(canvas, x, y, 8, SHELTER_FILL)
@@ -429,25 +611,257 @@ def _legend_icon(canvas, kind, x, y):
         _Van(canvas, "legend_van", VEHICLE_COLORS[0], x, y, 5.5)
     elif kind in SPECIES_COLORS:
         draw_paw(canvas, x, y, 6, SPECIES_COLORS[kind])
-    elif kind == "assigned":
-        canvas.create_line(x - 11, y, x + 11, y, fill=LEGEND_LINK, width=2)
-    elif kind == "trying":
-        canvas.create_line(x - 11, y, x + 11, y, fill=TRY_COLOR, width=3, dash=(6, 4))
     else:
-        face = {"road": ROAD_FACE, "rough": ROUGH_FACE, "wall": WALL_FACE}[kind]
-        canvas.create_rectangle(x - 11, y - 6, x + 11, y + 6, fill=face,
-                                outline=LEGEND_TILE_EDGE)
+        raise ValueError(f"unknown legend kind {kind!r}")
+
+
+# ---------------------------------------------------------------------------
+# Run options: the settings of one run, and the code that turns them into a
+# problem. The launcher and the command line both use these functions, so the
+# two always build the same run. instance.py and interfaces.py are not changed:
+# options the generator does not take are applied after it (see build_instance).
+# ---------------------------------------------------------------------------
+
+SPECIES = ("dog", "cat", "bird")
+MAX_VEHICLES = 10               # keeps the map readable; the solvers have no such limit
+MAX_SEVERITY = 5
+GENERATED_SEVERITY = (1, 3)     # the range instance.py draws severities from
+
+# Every setting of one run. Names match the launcher panel and the command line.
+DEFAULT_RUN = {
+    "map_size": 25, "seed": 42, "search_seed": None,
+    "animals": 6,
+    "species_counts": None,                 # None: random mix from the seed; else [dog, cat, bird]
+    "severity_range": GENERATED_SEVERITY,   # (lowest, highest)
+    "vehicles": 2,
+    "van_capacities": 2,                    # one number for every van, or one number per van
+    "shelter_capacities": None,             # None: generated; else {(shelter_id, species): capacity}
+    "assignment": "csp", "routing": "hill",
+    "w_dist": 1.0, "w_sev": 1.0, "w_over": 1000.0,
+    "pickup_time": 1.0, "drop_time": 1.0,
+    "restarts": 10, "perturb_moves": 5, "iterations": 1000,
+    "start_temp": 100.0, "end_temp": 1.0,
+    "neighbour_max_tries": 50, "transfer_max_tries": 30,
+}
+
+
+def run_options(**changes):
+    """A copy of DEFAULT_RUN with the given changes. An unknown name is an error."""
+    unknown = [key for key in changes if key not in DEFAULT_RUN]
+    if unknown:
+        raise ValueError("Unknown run option: " + ", ".join(unknown))
+    opts = dict(DEFAULT_RUN)
+    opts.update(changes)
+    return opts
+
+
+def parse_int_list(text):
+    """'3, 2 1' -> [3, 2, 1]. Raises ValueError if a part is not a whole number."""
+    parts = [part for part in re.split(r"[\s,]+", text.strip()) if part]
+    return [int(part) for part in parts]
+
+
+def van_capacity_list(value, vehicles):
+    """One number gives every van that capacity; a list gives one capacity per van."""
+    if isinstance(value, int):
+        caps = [value] * vehicles
+    else:
+        caps = [int(c) for c in value]
+        if len(caps) != vehicles:
+            raise ValueError(f"{vehicles} vans need {vehicles} capacities, "
+                             f"but {len(caps)} were given.")
+    if any(c < 1 for c in caps):
+        raise ValueError("Every van capacity must be at least 1.")
+    return caps
+
+
+def validate_run_options(opts):
+    """Raises ValueError, with a message for the person, when a setting cannot be used."""
+    def need(ok, message):
+        if not ok:
+            raise ValueError(message)
+
+    need(opts["map_size"] in (5, 25, 30), "Map must be 5 x 5, 25 x 25 or 30 x 30.")
+    need(opts["assignment"] in ("csp", "greedy"), "Assignment must be CSP solver or greedy.")
+    need(opts["routing"] in ROUTING_METHODS, "Routing must be hill, anneal or greedy.")
+    need(1 <= opts["vehicles"] <= MAX_VEHICLES, f"Vans must be between 1 and {MAX_VEHICLES}.")
+    van_capacity_list(opts["van_capacities"], opts["vehicles"])     # raises on bad input
+    need(opts["animals"] >= 1, "Animals must be at least 1.")
+    counts = opts["species_counts"]
+    if counts is not None:
+        need(len(counts) == len(SPECIES), "Species counts need three numbers: dog, cat, bird.")
+        need(all(n >= 0 for n in counts), "Species counts cannot be negative.")
+        need(sum(counts) == opts["animals"],
+             f"Species counts add up to {sum(counts)}, but there are {opts['animals']} animals.")
+    low, high = opts["severity_range"]
+    need(1 <= low <= high <= MAX_SEVERITY,
+         f"Severity must run from 1 to {MAX_SEVERITY}, lowest first.")
+    for (sid, species), value in (opts["shelter_capacities"] or {}).items():
+        need(species in SPECIES, f"Unknown species {species!r} in shelter capacities.")
+        need(value >= 0, "Shelter capacities cannot be negative.")
+    for key, label in (("w_dist", "Distance weight"), ("w_sev", "Severity weight"),
+                       ("w_over", "Overflow fee"), ("pickup_time", "Pickup time"),
+                       ("drop_time", "Drop time"), ("restarts", "Restarts"),
+                       ("perturb_moves", "Perturbation moves"), ("iterations", "Iterations"),
+                       ("neighbour_max_tries", "Neighbour tries"),
+                       ("transfer_max_tries", "Transfer tries")):
+        need(opts[key] >= 0, f"{label} cannot be negative.")
+    need(opts["start_temp"] > 0, "Start temperature must be above zero.")
+    need(0 < opts["end_temp"] <= opts["start_temp"],
+         "End temperature must be above zero and not above the start temperature.")
+
+
+def build_instance(opts):
+    """The problem for these settings, without the distance matrix.
+
+    instance.py makes the base instance. The options below are applied on top of it,
+    each from its own seeded generator. With default settings nothing changes, so the
+    result is exactly the generator's instance."""
+    validate_run_options(opts)
+    vans = van_capacity_list(opts["van_capacities"], opts["vehicles"])
+    config = Config(
+        map_size=opts["map_size"], num_animals=opts["animals"],
+        num_vehicles=opts["vehicles"], vehicle_capacity=max(vans),
+        w_dist=opts["w_dist"], w_sev=opts["w_sev"], w_over=opts["w_over"],
+        seed=opts["seed"], pickup_time=opts["pickup_time"], drop_time=opts["drop_time"],
+        start_temp=opts["start_temp"], end_temp=opts["end_temp"],
+        restarts=opts["restarts"], perturb_moves=opts["perturb_moves"],
+        neighbour_max_tries=opts["neighbour_max_tries"],
+        transfer_max_tries=opts["transfer_max_tries"])
+    problem = generate_instance(config)
+    animals = [a for a in problem.animals if a.needs_shelter]
+
+    if opts["species_counts"] is not None:
+        pool = [sp for sp, n in zip(SPECIES, opts["species_counts"]) for _ in range(n)]
+        random.Random(opts["seed"] + 1).shuffle(pool)
+        for animal, species in zip(animals, pool):
+            animal.species = species
+
+    low, high = opts["severity_range"]
+    if (low, high) != GENERATED_SEVERITY:
+        rng = random.Random(opts["seed"] + 2)
+        for animal in animals:
+            animal.severity = rng.randint(low, high)
+
+    for (sid, species), value in (opts["shelter_capacities"] or {}).items():
+        shelter = problem.shelter_map.get(sid)
+        if shelter is None or shelter.is_overflow:
+            raise ValueError(f"Shelter {sid} is not a shelter on this "
+                             f"{opts['map_size']} x {opts['map_size']} map.")
+        caps = dict(shelter.initial)
+        caps[species] = value          # 0 means the shelter refuses this species
+        shelter.initial = caps
+    for shelter in problem.shelters:
+        shelter.reset()
+
+    for vehicle, capacity in zip(problem.vehicles, vans):
+        vehicle.capacity = capacity
+    return problem
+
+
+def build_run(opts):
+    """Returns (problem, distance matrix) for a run."""
+    problem = build_instance(opts)
+    return problem, build_distance_matrix(problem)
+
+
+def _csv(value):
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(v) for v in value)
+    return str(value)
+
+
+RUN_FLAGS = (
+    ("map_size", "--map-size"), ("seed", "--seed"), ("search_seed", "--search-seed"),
+    ("animals", "--animals"), ("species_counts", "--species-counts"),
+    ("severity_range", "--severity-range"), ("vehicles", "--vehicles"),
+    ("van_capacities", "--van-capacities"), ("assignment", "--assignment"),
+    ("routing", "--routing"), ("w_dist", "--w-dist"), ("w_sev", "--w-sev"),
+    ("w_over", "--w-over"), ("pickup_time", "--pickup-time"), ("drop_time", "--drop-time"),
+    ("restarts", "--restarts"), ("perturb_moves", "--perturb-moves"),
+    ("iterations", "--iterations"), ("start_temp", "--start-temp"), ("end_temp", "--end-temp"),
+    ("neighbour_max_tries", "--neighbour-tries"), ("transfer_max_tries", "--transfer-tries"),
+)
+
+
+def shelter_caps_tokens(overrides):
+    """{(shelter_id, species): value} as command-line tokens such as '0:2,-,1'."""
+    by_shelter = {}
+    for (sid, species), value in (overrides or {}).items():
+        by_shelter.setdefault(sid, {})[species] = value
+    tokens = []
+    for sid in sorted(by_shelter):
+        cells = [str(by_shelter[sid][sp]) if sp in by_shelter[sid] else "-" for sp in SPECIES]
+        tokens.append(f"{sid}:{','.join(cells)}")
+    return tokens
+
+
+def parse_shelter_caps(tokens):
+    """['0:2,-,1', '1:-,3,-'] -> {(0, 'dog'): 2, (0, 'bird'): 1, (1, 'cat'): 3}.
+    '-' keeps the generated value."""
+    overrides = {}
+    for token in tokens:
+        sid_text, sep, cells = token.partition(":")
+        parts = [p.strip() for p in cells.split(",")]
+        if not sep or len(parts) != len(SPECIES):
+            raise ValueError(f"Shelter capacity {token!r} must look like 0:2,-,1")
+        sid = int(sid_text)
+        for species, part in zip(SPECIES, parts):
+            if part != "-":
+                overrides[(sid, species)] = int(part)
+    return overrides or None
+
+
+def parse_pair(text):
+    values = parse_int_list(text)
+    if len(values) != 2:
+        raise ValueError("Give two numbers, e.g. 1,3.")
+    return tuple(values)
+
+
+def parse_van_capacities(text):
+    values = parse_int_list(text)
+    return values[0] if len(values) == 1 else values
+
+
+def opts_to_argv(opts, cell=None, interval=150, show_routes=True):
+    """The command-line arguments that give visualize.py these settings."""
+    argv = []
+    for key, flag in RUN_FLAGS:
+        value = opts[key]
+        if value is not None:
+            argv += [flag, _csv(value)]
+    tokens = shelter_caps_tokens(opts["shelter_capacities"])
+    if tokens:
+        argv += ["--shelter-caps", *tokens]
+    if cell is not None:
+        argv += ["--cell-size", str(cell)]
+    argv += ["--interval", str(interval)]
+    if not show_routes:
+        argv.append("--no-paths")
+    return argv
 
 
 # ---------------------------------------------------------------------------
 # Widgets: a dark scrollbar, a scrollable panel and a dark slider
 # ---------------------------------------------------------------------------
 
+class FixedBox(tk.Frame):
+    """A frame with a fixed height. Its contents may change, but its size does not,
+    so text that wraps differently never moves the rest of the panel."""
+
+    def __init__(self, parent, height, bg):
+        super().__init__(parent, bg=bg, height=height)
+        self.pack_propagate(False)
+
+
 class _SlimBar(tk.Canvas):
     """A dark, rounded scrollbar drawn on a canvas. Native scrollbars take the
     operating system's colours, which is why they looked white on Windows.
 
-    Attributes use the _sb_ prefix so they never clash with tkinter's own."""
+    The thumb is one item that is moved and hidden, never deleted, so scrolling
+    does not flash. Attributes use the _sb_ prefix so they never clash with
+    tkinter's own."""
 
     def __init__(self, parent, command):
         super().__init__(parent, width=8, bg=BG, highlightthickness=0, bd=0)
@@ -456,6 +870,8 @@ class _SlimBar(tk.Canvas):
         self._sb_last = 1.0
         self._sb_color = BORDER
         self._sb_drag = None
+        self._sb_thumb = self.create_polygon(0, 0, 0, 0, 0, 0, smooth=True,
+                                             fill=BORDER, outline="", state="hidden")
         self.bind("<Configure>", lambda e: self._sb_draw())
         self.bind("<Button-1>", self._sb_press)
         self.bind("<B1-Motion>", self._sb_move)
@@ -479,20 +895,24 @@ class _SlimBar(tk.Canvas):
         return h, pad, track, thumb, top
 
     def _sb_draw(self):
-        self.delete("all")
         w = self.winfo_width()
-        if w < 4 or self.winfo_height() < 20:
+        h = self.winfo_height()
+        if w < 4 or h < 20:
             return
-        h, pad, track, thumb, top = self._sb_geom()
+        if self._sb_first <= 0.0 and self._sb_last >= 1.0:
+            self.itemconfigure(self._sb_thumb, state="hidden")     # nothing to scroll
+            return
+        h, pad, _track, thumb, top = self._sb_geom()
         top = min(top, h - pad - thumb)
-        round_rect(self, 1, top, w - 1, top + thumb, 3, fill=self._sb_color, outline="")
+        self.coords(self._sb_thumb, *_rrect_pts(1, top, w - 1, top + thumb, 3))
+        self.itemconfigure(self._sb_thumb, state="normal", fill=self._sb_color)
 
     def _sb_hover(self, on):
         self._sb_color = MUTED if on else BORDER
         self._sb_draw()
 
     def _sb_press(self, event):
-        _, _, _, thumb, top = self._sb_geom()
+        _h, _pad, _track, thumb, top = self._sb_geom()
         if top <= event.y <= top + thumb:
             self._sb_drag = event.y - top
         else:
@@ -507,7 +927,7 @@ class _SlimBar(tk.Canvas):
         self._sb_drag = None
 
     def _sb_move_to(self, y):
-        _, pad, track, _, _ = self._sb_geom()
+        _h, pad, track, _thumb, _top = self._sb_geom()
         size = self._sb_last - self._sb_first
         first = (y - self._sb_drag - pad) / track
         first = min(max(first, 0.0), max(0.0, 1.0 - size))
@@ -517,16 +937,19 @@ class _SlimBar(tk.Canvas):
 class _ScrollPanel(tk.Frame):
     """A vertical scroll area whose `inner` frame holds the content.
 
-    The dark scrollbar appears only while the content is taller than the area.
-    The mouse wheel scrolls the panel only while the pointer is over it."""
+    The scrollbar is always reserved, so the content width never changes. When the
+    content height changes, the scroll position is kept in pixels, not as a
+    fraction, so the visible content does not jump. The mouse wheel scrolls the
+    panel only while the pointer is over it."""
 
     def __init__(self, parent, bg):
         super().__init__(parent, bg=bg)
-        self._sp_on = False
+        self._total = 1.0               # height of the scrollable content, in pixels
+        self.bar = _SlimBar(self, self._scroll_to)
+        self.bar.pack(side="right", fill="y", padx=(SCROLL_GAP, 0))
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
-        self.bar = _SlimBar(self, self.canvas.yview_moveto)
-        self.canvas.configure(yscrollcommand=self.bar._sb_set)
         self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.configure(yscrollcommand=self.bar._sb_set)
 
         self.inner = tk.Frame(self.canvas, bg=bg)
         self._sp_win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
@@ -538,24 +961,24 @@ class _ScrollPanel(tk.Frame):
         self.bind_all("<Button-4>", self._on_wheel, add="+")
         self.bind_all("<Button-5>", self._on_wheel, add="+")
 
+    def _scroll_to(self, first):
+        self.canvas.yview_moveto(first)
+
     def _sync(self, _event=None):
         cw = self.canvas.winfo_width()
         ch = self.canvas.winfo_height()
         if cw < 2 or ch < 2:
             return
         need = self.inner.winfo_reqheight()
-        scrollable = need > ch
-        if scrollable and not self._sp_on:
-            self.bar.pack(side="right", fill="y", padx=(SCROLL_GAP, 0), before=self.canvas)
-            self._sp_on = True
-        elif not scrollable and self._sp_on:
-            self.bar.pack_forget()
-            self._sp_on = False
         total = max(ch, need)
+        # Remember the visible top in pixels before the content height changes
+        first, _last = self.canvas.yview()
+        top_px = first * self._total
         self.canvas.itemconfigure(self._sp_win, width=cw, height=total)
         self.canvas.configure(scrollregion=(0, 0, cw, total))
-        if not scrollable:
-            self.canvas.yview_moveto(0)
+        self._total = float(total)
+        top_px = min(top_px, max(0.0, total - ch))
+        self.canvas.yview_moveto(top_px / total if total else 0.0)
 
     def _owns(self, widget):
         while widget is not None:
@@ -565,7 +988,7 @@ class _ScrollPanel(tk.Frame):
         return False
 
     def _on_wheel(self, event):
-        if not self._sp_on:
+        if self._total <= self.canvas.winfo_height():
             return
         try:
             widget = self.winfo_containing(event.x_root, event.y_root)
@@ -637,9 +1060,13 @@ class _DarkSlider(tk.Canvas):
 class _Window:
     """The Tk window for one run.
 
-    The board is redrawn whenever its size changes, at the cell size that fits.
-    Each frame moves the items that changed and updates the side panel. The
-    current frame is kept in self.index, so a resize redraws the same frame."""
+    The board is redrawn whenever its size or its zoom changes. Each frame moves
+    the items that changed and updates the side panel. The current frame is kept
+    in self.index, so a resize or a zoom step redraws the same frame.
+
+    The board is a scrollable canvas. The map is drawn at absolute positions
+    (ox, oy and the cell size), and the canvas scrolls over them. When the map
+    fits, the scroll area is exactly the board and nothing scrolls."""
 
     def __init__(self, viz, problem, solution, dist, trace, label,
                  assign_stats, routing_stats):
@@ -660,6 +1087,9 @@ class _Window:
             self.states = _assignment_frames(problem, trace, solution.assignment,
                                              viz.assign_max_frames)
         self.n_assign = len(self.states) + ASSIGN_HOLD_FRAMES if self.states else 0
+        self.has_trace = bool(trace)
+        self.tree = SearchTree(trace or [])
+        self.tree_view = None
         self.timelines = [_timeline(problem, r, solution.assignment, paths)
                           for r in solution.routes]
         self.n_route = max((len(t) for t in self.timelines), default=0)
@@ -689,22 +1119,35 @@ class _Window:
         self.delay_ms = max(DELAY_MIN, min(DELAY_MAX, int(viz.interval)))
         self.last_step = None
 
+        # Board geometry. cell is the current cell size; fit_cell is the size that
+        # shows the whole map; zoom_cell is the size the user chose (None at Fit).
         self.cell = MIN_CELL_PX
+        self.fit_cell = None
+        self.zoom_cell = None
         self.ox = 0
         self.oy = 0
+        self._scroll_w = 0
+        self._scroll_h = 0
+        self._laid_out = False
+        self.zoom_label = None
         self._lane_gap = LANE_MIN_PX
         self._badges = {}
         self._shelter_rows = {}
         self._progress_frac = 0.0
+        self._prog_bg = None
+        self._prog_fill = None
         self._tick_id = None
         self._relayout_id = None
         self._phase_shown = None
         self.route_items = []
         self.link_items = {}
+        self._link_halos = {}
         self.try_item = None
+        self._try_halo = None
         self.animal_tags = {}
         self.vans = []
         self._a = {}
+        self._tree_kv = {}
         self._van_rows = []
         self._r_delivered = None
         self.delay_var = None
@@ -749,7 +1192,8 @@ class _Window:
         tk.Label(titles, text="Animal Rescue Planner", font=display_font(20),
                  fg=TEXT, bg=BG).pack(anchor="w")
         subtitle = (f"{self.label}, {self.rows} x {self.cols} map, "
-                    f"{len(self.needing)} animals, {len(self.problem.vehicles)} vehicle(s)")
+                    f"{len(self.needing)} animals, {len(self.problem.vehicles)} van(s), "
+                    f"seed {self.problem.config.seed}")
         tk.Label(titles, text=subtitle, font=body_font(10), fg=MUTED,
                  bg=BG).pack(anchor="w", pady=(2, 0))
 
@@ -769,17 +1213,21 @@ class _Window:
         col = tk.Frame(parent, bg=BG)
         col.grid(row=0, column=0, sticky="nsew", padx=(0, 24))
         col.columnconfigure(0, weight=1)
-        col.rowconfigure(0, weight=1)
+        col.rowconfigure(1, weight=1)
+
+        self._build_zoom_bar(col)
 
         self.board = tk.Canvas(col, bg=BOARD_BG, highlightthickness=0)
-        self.board.grid(row=0, column=0, sticky="nsew")
+        self.board.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         self.board.bind("<Configure>", self._on_board_configure)
+        self._bind_board_input()
 
         legend = tk.Frame(col, bg=BG)
-        legend.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        legend.grid(row=2, column=0, sticky="ew", pady=(12, 0))
         for i, (kind, text) in enumerate(LEGEND_ITEMS):
             item = tk.Frame(legend, bg=BG)
-            item.grid(row=i // 6, column=i % 6, sticky="w", padx=(0, 18), pady=2)
+            item.grid(row=i // LEGEND_COLS, column=i % LEGEND_COLS, sticky="w",
+                      padx=(0, 16), pady=2)
             icon = tk.Canvas(item, width=28, height=18, bg=BG, highlightthickness=0)
             icon.pack(side="left")
             _legend_icon(icon, kind, 14, 9)
@@ -787,11 +1235,14 @@ class _Window:
                      bg=BG).pack(side="left", padx=(6, 0))
 
         bar = tk.Frame(col, bg=BG)
-        bar.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        bar.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         bar.columnconfigure(0, weight=1)
 
         self.progress = tk.Canvas(bar, height=4, bg=BG, highlightthickness=0)
         self.progress.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        self._prog_bg = self.progress.create_rectangle(0, 0, 0, 4, fill=TRACK, outline="")
+        self._prog_fill = self.progress.create_rectangle(0, 0, 0, 4, fill=ACCENT, outline="",
+                                                         state="hidden")
         self.progress.bind("<Configure>", lambda e: self._draw_progress())
 
         ctrl = tk.Frame(bar, bg=BG)
@@ -812,6 +1263,30 @@ class _Window:
                                     bg=BG, width=7, anchor="e")
         self.delay_label.pack(side="left", padx=(12, 0))
         self._on_delay_var()
+
+    def _build_zoom_bar(self, col):
+        bar = tk.Frame(col, bg=BG)
+        bar.grid(row=0, column=0, sticky="ew")
+        tk.Label(bar, text="Zoom", font=body_font(10, "bold"), fg=MUTED,
+                 bg=BG).pack(side="left", padx=(0, 10))
+        self._button(bar, "\u2212", self.zoom_out).pack(side="left")
+        self.zoom_label = tk.Label(bar, text="100 %", font=body_font(10, "bold"),
+                                   fg=TEXT, bg=BG, width=7)
+        self.zoom_label.pack(side="left", padx=8)
+        self._button(bar, "+", self.zoom_in).pack(side="left")
+        self._button(bar, "Fit", self.zoom_fit).pack(side="left", padx=(8, 0))
+
+    def _bind_board_input(self):
+        """Wheel events are read on the whole window and passed on only when the
+        pointer is over the board, so they work on Windows, where the wheel goes to
+        the focused window, and on Linux."""
+        self.root.bind_all("<MouseWheel>", self._on_wheel_anywhere, add="+")
+        self.root.bind_all("<Button-4>", self._on_wheel_anywhere, add="+")
+        self.root.bind_all("<Button-5>", self._on_wheel_anywhere, add="+")
+        cv = self.board
+        cv.bind("<ButtonPress-1>", lambda e: cv.scan_mark(e.x, e.y))
+        cv.bind("<B1-Motion>", lambda e: cv.scan_dragto(e.x, e.y, gain=1))
+        cv.bind("<Double-Button-1>", lambda e: self.zoom_fit())
 
     def _button(self, parent, text, command, primary=False):
         base = ACCENT if primary else PANEL_HI
@@ -871,11 +1346,12 @@ class _Window:
 
         self._build_totals(inner)
         self._build_now(inner)
+        self._build_tree(inner)
         self._build_solver(inner)
         self._build_shelters(inner)
 
     def _build_totals(self, inner):
-        totals = self._card(inner, f"Totals, {len(self.problem.vehicles)} vehicle(s)")
+        totals = self._card(inner, f"Totals, {len(self.problem.vehicles)} van(s)")
         grid = tk.Frame(totals, bg=PANEL)
         grid.pack(fill="x")
         grid.columnconfigure(0, weight=1)
@@ -902,17 +1378,24 @@ class _Window:
                                  bg=PANEL, anchor="w")
         self.now_step.pack(fill="x")
 
-        # Two blocks share one slot: the assignment numbers in phase 1, the
-        # delivery numbers in phase 2. Only one is shown at a time.
-        self.now_assign = tk.Frame(now, bg=PANEL)
+        # The two blocks share one grid cell, so the cell is as tall as the taller
+        # of them and switching phase never changes the card's height.
+        stack = tk.Frame(now, bg=PANEL)
+        stack.pack(fill="x", pady=(8, 0))
+        stack.columnconfigure(0, weight=1)
+        self.now_assign = tk.Frame(stack, bg=PANEL)
+        self.now_assign.grid(row=0, column=0, sticky="nsew")
         self._a = self._kv_rows(self.now_assign, ["Placed", "Tries", "Undone",
                                                   "Best overflow", "Best distance"])
-        self.now_route = tk.Frame(now, bg=PANEL)
+        self.now_route = tk.Frame(stack, bg=PANEL)
+        self.now_route.grid(row=0, column=0, sticky="nsew")
         self._build_now_route(self.now_route)
 
-        self.now_note = tk.Label(now, text="", font=body_font(10), fg=MUTED, bg=PANEL,
-                                 anchor="w", justify="left", wraplength=SIDE_PX - 100)
-        self.now_note.pack(fill="x", pady=(10, 0))
+        box = FixedBox(now, NOW_NOTE_PX, PANEL)
+        box.pack(fill="x", pady=(10, 0))
+        self.now_note = tk.Label(box, text="", font=body_font(10), fg=MUTED, bg=PANEL,
+                                 anchor="nw", justify="left", wraplength=SIDE_PX - 100)
+        self.now_note.pack(anchor="nw", fill="x")
 
     def _build_now_route(self, parent):
         row = tk.Frame(parent, bg=PANEL)
@@ -941,6 +1424,84 @@ class _Window:
             tk.Label(vrow, text="aboard", font=body_font(9), fg=MUTED,
                      bg=PANEL).pack(side="right", padx=(0, 8))
             self._van_rows.append((aboard, dist))
+
+    def _build_tree(self, inner):
+        card = self._card(inner, "Search tree")
+        tree = self.tree
+        if not self.has_trace:
+            note = "No assignment trace was supplied, so there is no search to draw."
+        elif tree.tries == 0:
+            note = ("Greedy makes one placement per animal, so the tree is a single path. "
+                    "It turns green once every animal is placed.")
+        else:
+            note = ("Each dot is one placement the solver tried. Columns are search depth. "
+                    "The orange branch is being explored, grey branches were undone, and "
+                    "the green path leads to the best complete assignment.")
+        if tree.truncated:
+            note += (f" Showing the first {tree.cut_pos:,} of {tree.total_records:,} "
+                     f"records, to keep the canvas responsive.")
+
+        box = FixedBox(card, TREE_NOTE_PX, PANEL)
+        box.pack(fill="x", pady=(0, 10))
+        tk.Label(box, text=note, font=body_font(9), fg=MUTED, bg=PANEL, anchor="nw",
+                 justify="left", wraplength=SIDE_PX - 90).pack(anchor="nw", fill="x")
+
+        # A one-pixel frame around the tree keeps its edge crisp against the panel
+        frame = tk.Frame(card, bg=BORDER)
+        frame.pack(anchor="w")
+        canvas = tk.Canvas(frame, width=TREE_W, height=TREE_H, bg=TRACK,
+                           highlightthickness=0, bd=0)
+        canvas.pack(padx=1, pady=1)
+        self.tree_view = TreeCanvas(canvas, tree, TREE_COLORS, TREE_W, TREE_H,
+                                    label_font=body_font(8, "bold"))
+
+        # Dot legend: each sample is drawn the way TreeCanvas draws the dot
+        tk.Label(card, text="Dots", font=body_font(9, "bold"), fg=FAINT, bg=PANEL,
+                 anchor="w").pack(fill="x", pady=(12, 4))
+        dots = tk.Frame(card, bg=PANEL)
+        dots.pack(fill="x")
+        dots.columnconfigure(0, weight=1)
+        dots.columnconfigure(1, weight=1)
+        for i, (_key, text, color, hollow) in enumerate(TREE_DOT_LEGEND):
+            item = tk.Frame(dots, bg=PANEL)
+            item.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 12), pady=2)
+            icon = tk.Canvas(item, width=14, height=14, bg=PANEL, highlightthickness=0)
+            icon.pack(side="left")
+            if hollow:
+                icon.create_oval(3, 3, 11, 11, fill=PANEL, outline=color, width=2)
+            else:
+                icon.create_oval(3, 3, 11, 11, fill=color, outline="")
+            tk.Label(item, text=text, font=body_font(9), fg=MUTED,
+                     bg=PANEL).pack(side="left", padx=(6, 0))
+
+        # Link legend: each sample has the colour and width TreeCanvas uses
+        tk.Label(card, text="Links", font=body_font(9, "bold"), fg=FAINT, bg=PANEL,
+                 anchor="w").pack(fill="x", pady=(12, 4))
+        lines = tk.Frame(card, bg=PANEL)
+        lines.pack(fill="x")
+        lines.columnconfigure(0, weight=1)
+        lines.columnconfigure(1, weight=1)
+        for i, (_key, text, color, width) in enumerate(TREE_LINE_LEGEND):
+            item = tk.Frame(lines, bg=PANEL)
+            item.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 12), pady=2)
+            icon = tk.Canvas(item, width=26, height=12, bg=PANEL, highlightthickness=0)
+            icon.pack(side="left")
+            icon.create_line(2, 6, 24, 6, fill=color, width=width, capstyle="round")
+            tk.Label(item, text=text, font=body_font(9), fg=MUTED,
+                     bg=PANEL).pack(side="left", padx=(6, 0))
+
+        self._tree_kv = self._kv_rows(card, ["Tries drawn", "Dead ends", "Pruned by bound",
+                                             "Refused", "Complete assignments",
+                                             "Deepest level"])
+        self._set_tree_counts(self.tree_view.show(0))
+
+    def _set_tree_counts(self, counts):
+        values = {"Tries drawn": counts["tries"], "Dead ends": counts["dead"],
+                  "Pruned by bound": counts["pruned"], "Refused": counts["rejected"],
+                  "Complete assignments": counts["solutions"],
+                  "Deepest level": counts["deepest"]}
+        for key, value in values.items():
+            self._tree_kv[key].config(text=f"{value:,}")
 
     def _build_solver(self, inner):
         solver = self._card(inner, "Solver statistics")
@@ -973,9 +1534,13 @@ class _Window:
             ("Final cost", _fmt_num(final)),
             ("Improvement", improve),
         ]
+        if r.get("seed") is not None and r.get("method") != "greedy":
+            route_rows.insert(0, ("Search seed", str(r["seed"])))
         right = tk.Frame(cols, bg=PANEL)
         right.grid(row=0, column=1, sticky="nw")
-        self._stat_block(right, "Routing", ROUTING_SUBTITLE, route_rows)
+        self._stat_block(right, "Routing",
+                         ROUTING_TITLES.get(r.get("method"), "Routing search"),
+                         route_rows)
 
     def _build_shelters(self, inner):
         shelters = self._card(inner, "Shelters")
@@ -1000,12 +1565,17 @@ class _Window:
             tk.Label(table, text=_accept_text(s), font=body_font(9), fg=MUTED, bg=PANEL,
                      anchor="w", justify="left", wraplength=120).grid(
                 row=row_index, column=1, sticky="w", padx=(0, 10), pady=3)
+
+            # The load bar is one background and one fill item, updated in place
             bar = tk.Canvas(table, width=BAR_W, height=8, bg=PANEL, highlightthickness=0)
             bar.grid(row=row_index, column=2, padx=(0, 8), pady=3)
+            bar.create_rectangle(0, 0, BAR_W, 8, fill=TRACK, outline="")
+            fill_item = bar.create_rectangle(0, 0, 0, 8, fill=GOOD, outline="",
+                                             state="hidden")
             count = tk.Label(table, text="0", font=body_font(10, "bold"), fg=TEXT,
                              bg=PANEL, width=7, anchor="e")
             count.grid(row=row_index, column=3, sticky="e", pady=3)
-            self._shelter_rows[sid] = (bar, count)
+            self._shelter_rows[sid] = (bar, fill_item, count)
 
     def _apply_start_mode(self):
         root = self.root
@@ -1053,23 +1623,112 @@ class _Window:
             self._layout_board()
 
     def _layout_board(self):
-        """Works out the cell size that fills the board area, then draws the board."""
+        """Works out the Fit size for the board, then applies the zoom the user
+        has chosen (or Fit) and draws the board."""
         cv = self.board
-        width, height = cv.winfo_width(), cv.winfo_height()
-        if width < 80 or height < 80:
+        cw, ch = cv.winfo_width(), cv.winfo_height()
+        if cw < 80 or ch < 80:
             return
-        avail_w = width - 2 * BOARD_PAD_X
-        avail_h = height - BOARD_PAD_TOP - BOARD_PAD_BOTTOM
-        cell = max(MIN_CELL_PX, int(min(avail_w // self.cols, avail_h // self.rows)))
-        if self.viz.cell_limit is not None:
-            cell = min(cell, self.viz.cell_limit)
-        self.cell = cell
-        self.ox = (width - self.cols * cell) // 2
-        self.oy = BOARD_PAD_TOP + (avail_h - self.rows * cell) // 2
-        self._lane_gap = max(LANE_MIN_PX, round(cell * LANE_FRACTION))
+        fit = fit_cell_for(cw, ch, self.cols, self.rows, self.viz.cell_limit)
+        self.fit_cell = fit
+        if self.zoom_cell is None:
+            target = fit
+        else:
+            target = max(fit, min(zoom_max_cell(fit), self.zoom_cell))
+        self._apply_cell(target, None, cw, ch)
+
+    # ----- zoom -----
+
+    def zoom_in(self):
+        self._zoom_step(1)
+
+    def zoom_out(self):
+        self._zoom_step(-1)
+
+    def zoom_fit(self):
+        if self.fit_cell is not None:
+            self._set_cell(self.fit_cell, None)
+
+    def _zoom_step(self, direction, anchor=None):
+        if self.fit_cell is None:
+            return
+        new = step_cell(self.cell, direction, self.fit_cell, zoom_max_cell(self.fit_cell))
+        self._set_cell(new, anchor)
+
+    def _set_cell(self, new, anchor):
+        """Changes the cell size, keeping the map point under `anchor` (a position
+        on the board) in place. With no anchor, the centre of the board is kept."""
+        if self.fit_cell is None or new == self.cell:
+            return
+        cw, ch = self.board.winfo_width(), self.board.winfo_height()
+        if cw < 80 or ch < 80:
+            return
+        self._apply_cell(new, anchor, cw, ch)
+
+    def _apply_cell(self, new, anchor, cw, ch):
+        """Sets the cell size and lays the board out again. The map point under the
+        anchor stays under it, as far as the scrolling allows. The board is then
+        redrawn and the current frame is shown again."""
+        cv = self.board
+        keep = None
+        if self._laid_out:
+            ax, ay = (cw / 2, ch / 2) if anchor is None else anchor
+            keep = ((cv.canvasx(ax) - self.ox) / self.cell,
+                    (cv.canvasy(ay) - self.oy) / self.cell, ax, ay)
+
+        self.cell = new
+        self.zoom_cell = None if new <= self.fit_cell else new
+        self._place_board(cw, ch)
+
+        if keep is not None:
+            u, v, ax, ay = keep
+            left = anchored_scroll(self.ox, self.cell, u, ax, cw, self._scroll_w)
+            top = anchored_scroll(self.oy, self.cell, v, ay, ch, self._scroll_h)
+            self._move_view(left, top)
+        self._laid_out = True
+
         self._draw_board_items()
         if self.index is not None:
             self._render(self.index)
+        self._update_zoom_label()
+
+    def _place_board(self, cw, ch):
+        """Sets the map origin and the scrollable area for the current cell size."""
+        ox, oy, width, height = board_layout(cw, ch, self.cols, self.rows, self.cell)
+        self.ox, self.oy = ox, oy
+        self._scroll_w, self._scroll_h = width, height
+        cv = self.board
+        cv.configure(scrollregion=(0, 0, width, height))
+        scrollable = width > cw or height > ch
+        cv.configure(cursor="fleur" if scrollable else "arrow")
+
+    def _move_view(self, left, top):
+        cv = self.board
+        cv.xview_moveto(left / self._scroll_w if self._scroll_w else 0.0)
+        cv.yview_moveto(top / self._scroll_h if self._scroll_h else 0.0)
+
+    def _update_zoom_label(self):
+        if self.zoom_label is None or self.fit_cell is None:
+            return
+        pct = round(100 * self.cell / self.fit_cell)
+        self.zoom_label.config(text=f"{pct} %")
+
+    def _on_wheel_anywhere(self, event):
+        """Mouse wheel over the board zooms around the pointer. Shift + wheel pans
+        sideways. Wheel events elsewhere are left to the side panel."""
+        cv = self.board
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if widget is not cv or self.fit_cell is None:
+            return
+        up = event.num == 4 or getattr(event, "delta", 0) > 0
+        if event.state & 0x0001:
+            cv.xview_scroll(-1 if up else 1, "units")
+            return
+        anchor = (event.x_root - cv.winfo_rootx(), event.y_root - cv.winfo_rooty())
+        self._zoom_step(1 if up else -1, anchor)
 
     # ----- drawing the board -----
 
@@ -1112,31 +1771,37 @@ class _Window:
                     joinstyle="round", capstyle="round", state="hidden"))
 
         # Assignment links: one per animal, plus the placement being tried.
-        # Each link is a light outline with a dark line on top. The halos are drawn
+        # Widths and dash come from link_pens(), the same source the legend uses.
+        # Each link is a light outline with a line on top. The halos are drawn
         # first, so no link is covered by another link's outline.
         link_w = max(2, round(cell * 0.08))
+        pens = link_pens(link_w)
         self.link_items = {}
         self._link_halos = {}
         for a in self.needing:
             self._link_halos[a.id] = cv.create_line(
                 0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12, fill=LINK_HALO,
-                width=link_w + 3, capstyle="round", state="hidden", tags=(f"link{a.id}",))
+                width=pens["assigned"]["halo"], capstyle="round", state="hidden",
+                tags=(f"link{a.id}",))
         self._try_halo = cv.create_line(
             0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12, fill=LINK_HALO,
-            width=link_w + 4, capstyle="round", state="hidden", tags=("trying",))
+            width=pens["trying"]["halo"], capstyle="round", state="hidden", tags=("trying",))
         for a in self.needing:
             self.link_items[a.id] = cv.create_line(
-                0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12, fill=LINK_COLOR,
-                width=link_w, capstyle="round", state="hidden", tags=(f"link{a.id}",))
+                0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12,
+                fill=pens["assigned"]["fill"], width=pens["assigned"]["line"],
+                capstyle="round", state="hidden", tags=(f"link{a.id}",))
         self.try_item = cv.create_line(
-            0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12, fill=TRY_COLOR,
-            width=link_w + 1, dash=(6, 4), capstyle="round", state="hidden", tags=("trying",))
+            0, 0, 0, 0, 0, 0, smooth=True, splinesteps=12,
+            fill=pens["trying"]["fill"], width=pens["trying"]["line"],
+            dash=pens["trying"]["dash"], capstyle="round", state="hidden", tags=("trying",))
 
         # Shelters: a house icon, with a count badge on its top-right corner.
         # No names are drawn on the map; the Shelters table lists them.
         house_s = HOUSE_FIT * cell
         badge_r = max(6.0, BADGE_FIT * cell)
         show_badges = cell >= 14
+        badge_font = body_font(max(7, min(13, int(cell * 0.22))), "bold")
         self._badges = {}
         for s in self.problem.shelters:
             cx, cy = self._center(s.node)
@@ -1148,8 +1813,7 @@ class _Window:
             bx, by = cx + house_s, cy - house_s
             oval = cv.create_oval(bx - badge_r, by - badge_r, bx + badge_r, by + badge_r,
                                   fill=CHIP_EMPTY, outline=ICON_OUTLINE, width=1)
-            text = cv.create_text(bx, by, text="0", fill=CHIP_EMPTY_TEXT,
-                                  font=body_font(max(7, min(11, int(cell * 0.22))), "bold"))
+            text = cv.create_text(bx, by, text="0", fill=CHIP_EMPTY_TEXT, font=badge_font)
             self._badges[s.id] = (oval, text)
 
         # Base star
@@ -1270,28 +1934,35 @@ class _Window:
             cv.itemconfigure(oval, fill=fill)
             cv.itemconfigure(text, text=str(n), fill=ink)
 
-        for sid, (bar, count) in self._shelter_rows.items():
+        for sid, (bar, fill_item, count) in self._shelter_rows.items():
             n = counts.get(sid, 0)
             cap = self.capacity.get(sid)
             count.config(text=f"{n}/{cap}" if cap is not None else str(n))
-            bar.delete("all")
-            bar.create_rectangle(0, 0, BAR_W, 8, fill=TRACK, outline="")
-            if cap is not None:
-                if cap > 0 and n:
-                    color = FULL if n >= cap else GOOD
-                    bar.create_rectangle(0, 0, BAR_W * min(1.0, n / cap), 8,
-                                         fill=color, outline="")
-            elif n:
-                bar.create_rectangle(0, 0, BAR_W, 8, fill=OVERFLOW_FILL, outline="")
+            if cap is None:
+                shown, color, width = n > 0, OVERFLOW_FILL, BAR_W
+            elif cap > 0 and n > 0:
+                shown = True
+                color = FULL if n >= cap else GOOD
+                width = BAR_W * min(1.0, n / cap)
+            else:
+                shown, color, width = False, GOOD, 0
+            if shown:
+                bar.coords(fill_item, 0, 0, width, 8)
+                bar.itemconfigure(fill_item, fill=color, state="normal")
+            else:
+                bar.itemconfigure(fill_item, state="hidden")
 
     def _draw_progress(self):
         bar = self.progress
         width = bar.winfo_width()
-        bar.delete("all")
-        bar.create_rectangle(0, 0, width, 4, fill=TRACK, outline="")
-        if self._progress_frac > 0 and width > 1:
-            bar.create_rectangle(0, 0, width * self._progress_frac, 4,
-                                 fill=ACCENT, outline="")
+        if width < 2:
+            return
+        bar.coords(self._prog_bg, 0, 0, width, 4)
+        if self._progress_frac > 0:
+            bar.coords(self._prog_fill, 0, 0, width * self._progress_frac, 4)
+            bar.itemconfigure(self._prog_fill, state="normal")
+        else:
+            bar.itemconfigure(self._prog_fill, state="hidden")
 
     def _set_phase(self, phase):
         if phase == self._phase_shown:
@@ -1300,12 +1971,8 @@ class _Window:
         for pill, active in ((self.pill_assign, phase == 0), (self.pill_route, phase == 1)):
             pill.config(bg=ACCENT if active else PANEL_HI,
                         fg=ACCENT_INK if active else MUTED)
-        if phase == 0:
-            self.now_route.pack_forget()
-            self.now_assign.pack(fill="x", pady=(8, 0), before=self.now_note)
-        else:
-            self.now_assign.pack_forget()
-            self.now_route.pack(fill="x", pady=(8, 0), before=self.now_note)
+        # Raising a block shows it; both blocks already occupy the same space
+        (self.now_assign if phase == 0 else self.now_route).tkraise()
 
     def _render_state_labels(self):
         if self.finished:
@@ -1335,6 +2002,7 @@ class _Window:
 
     def _render_assignment(self, index):
         st = self.states[index]
+        self._set_tree_counts(self.tree_view.show(st["pos"]))
         problem = self.problem
         cv = self.board
         self._show_routing_items(False)
@@ -1378,6 +2046,7 @@ class _Window:
 
     def _render_routing(self, index):
         cv = self.board
+        self._set_tree_counts(self.tree_view.show(self.tree.total_records))
         for aid in self.link_items:
             cv.itemconfigure(f"link{aid}", state="hidden")
         cv.itemconfigure("trying", state="hidden")
@@ -1492,6 +2161,12 @@ class _Window:
             self.toggle_pause()
         elif key in ("r", "R"):
             self.restart()
+        elif key in ZOOM_IN_KEYS:
+            self.zoom_in()
+        elif key in ZOOM_OUT_KEYS:
+            self.zoom_out()
+        elif key in FIT_KEYS:
+            self.zoom_fit()
         elif key == "Left":
             self.step_back()
         elif key == "Right":
@@ -1521,8 +2196,8 @@ class _Window:
 class Visualizer:
     def __init__(self, cell_size=None, show_paths=True, interval=150,
                  assign_max_frames=ASSIGN_MAX_FRAMES, start="maximized"):
-        """cell_size: the largest size of a map cell, in inches. None means no
-                      limit: the map fills the window.
+        """cell_size: the largest size of a map cell at Fit, in inches. None means
+                      no limit: the map fills the board. Zoom can go past it.
         show_paths: draw each vehicle's full route line along the stored paths.
         interval: starting milliseconds between frames; the slider changes it.
         assign_max_frames: longest phase 1 in frames; longer traces are sampled.
@@ -1564,28 +2239,68 @@ class Visualizer:
 
 
 if __name__ == "__main__":
-    from instance import generate_instance
-    from csp import CspSolver, greedy_assignment
-    from search import optimize_routes_with_stats
-
     parser = argparse.ArgumentParser(description="Animate the animal rescue plan.")
-    parser.add_argument("--map-size", type=int, default=25, choices=(5, 25, 30))
-    parser.add_argument("--animals", type=int, default=6)
-    parser.add_argument("--vehicles", type=int, default=2)
-    parser.add_argument("--assignment", choices=("csp", "greedy"), default="csp",
-                        help="shelter assignment method shown in phase 1")
-    parser.add_argument("--cell-size", type=float, default=None,
-                        help="largest inches per map cell; by default the map fills the window")
-    parser.add_argument("--no-paths", action="store_true",
-                        help="hide the full vehicle route lines")
-    parser.add_argument("--interval", type=int, default=150,
-                        help="starting milliseconds between frames (the slider changes it)")
+    add = parser.add_argument
+    add("--map-size", type=int, default=DEFAULT_RUN["map_size"], choices=(5, 25, 30))
+    add("--seed", type=int, default=DEFAULT_RUN["seed"],
+        help="instance seed: map layout, animals, species, shelters")
+    add("--search-seed", type=int, default=None,
+        help="routing search seed (default: the instance seed)")
+    add("--animals", type=int, default=DEFAULT_RUN["animals"],
+        help="ignored when --species-counts is given")
+    add("--species-counts", default=None, help="dog,cat,bird counts, e.g. 3,2,1")
+    add("--severity-range", default="1,3", help="lowest,highest severity, e.g. 2,5")
+    add("--vehicles", type=int, default=DEFAULT_RUN["vehicles"])
+    add("--van-capacities", default=str(DEFAULT_RUN["van_capacities"]),
+        help="one number for every van, or one per van, e.g. 3 or 3,2,2")
+    add("--shelter-caps", nargs="*", default=[], metavar="ID:DOG,CAT,BIRD",
+        help="per-shelter capacities, e.g. 0:2,-,1 (- keeps the generated value)")
+    add("--assignment", choices=("csp", "greedy"), default=DEFAULT_RUN["assignment"])
+    add("--routing", choices=ROUTING_METHODS, default=DEFAULT_RUN["routing"])
+    add("--w-dist", type=float, default=DEFAULT_RUN["w_dist"])
+    add("--w-sev", type=float, default=DEFAULT_RUN["w_sev"])
+    add("--w-over", type=float, default=DEFAULT_RUN["w_over"])
+    add("--pickup-time", type=float, default=DEFAULT_RUN["pickup_time"])
+    add("--drop-time", type=float, default=DEFAULT_RUN["drop_time"])
+    add("--restarts", type=int, default=DEFAULT_RUN["restarts"])
+    add("--perturb-moves", type=int, default=DEFAULT_RUN["perturb_moves"])
+    add("--iterations", type=int, default=DEFAULT_RUN["iterations"])
+    add("--start-temp", type=float, default=DEFAULT_RUN["start_temp"])
+    add("--end-temp", type=float, default=DEFAULT_RUN["end_temp"])
+    add("--neighbour-tries", type=int, default=DEFAULT_RUN["neighbour_max_tries"])
+    add("--transfer-tries", type=int, default=DEFAULT_RUN["transfer_max_tries"])
+    add("--cell-size", type=float, default=None,
+        help="largest inches per map cell at Fit; by default the map fills the board. "
+             "Zoom can go past it.")
+    add("--no-paths", action="store_true", help="hide the full vehicle route lines")
+    add("--interval", type=int, default=150,
+        help="starting milliseconds between frames (the slider changes it)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--window", action="store_true",
                       help="start as an ordinary window at its natural size")
     mode.add_argument("--fullscreen", action="store_true",
                       help="start in fullscreen (F11 toggles it either way)")
     args = parser.parse_args()
+
+    try:
+        counts = parse_int_list(args.species_counts) if args.species_counts else None
+        opts = run_options(
+            map_size=args.map_size, seed=args.seed, search_seed=args.search_seed,
+            animals=sum(counts) if counts is not None else args.animals,
+            species_counts=counts,
+            severity_range=parse_pair(args.severity_range),
+            vehicles=args.vehicles,
+            van_capacities=parse_van_capacities(args.van_capacities),
+            shelter_capacities=parse_shelter_caps(args.shelter_caps),
+            assignment=args.assignment, routing=args.routing,
+            w_dist=args.w_dist, w_sev=args.w_sev, w_over=args.w_over,
+            pickup_time=args.pickup_time, drop_time=args.drop_time,
+            restarts=args.restarts, perturb_moves=args.perturb_moves,
+            iterations=args.iterations, start_temp=args.start_temp, end_temp=args.end_temp,
+            neighbour_max_tries=args.neighbour_tries, transfer_max_tries=args.transfer_tries)
+        problem, dist = build_run(opts)
+    except ValueError as err:
+        parser.error(str(err))
 
     if args.window:
         start = "window"
@@ -1594,13 +2309,8 @@ if __name__ == "__main__":
     else:
         start = "maximized"
 
-    config = Config(map_size=args.map_size, num_animals=args.animals,
-                    num_vehicles=args.vehicles, vehicle_capacity=2, seed=42)
-    problem = generate_instance(config)
-    dist = build_distance_matrix(problem)
-
     trace = []
-    if args.assignment == "csp":
+    if opts["assignment"] == "csp":
         solver = CspSolver()
         assignment = solver.solve(problem, dist, trace=trace)
         label = "CSP solver assignment"
@@ -1615,7 +2325,12 @@ if __name__ == "__main__":
         print("No feasible shelter assignment exists for this instance.")
         sys.exit(1)
 
-    routes, routing_stats = optimize_routes_with_stats(problem, assignment, dist)
+    search_seed = opts["search_seed"] if opts["search_seed"] is not None else opts["seed"]
+    routes, routing_stats = optimize_routes_with_stats(
+        problem, assignment, dist, method=opts["routing"],
+        seed=search_seed, iterations=opts["iterations"])
+    routing_stats["method"] = opts["routing"]
+    routing_stats["seed"] = search_seed
     solution = Solution(assignment, routes)
 
     viz = Visualizer(cell_size=args.cell_size, show_paths=not args.no_paths,
