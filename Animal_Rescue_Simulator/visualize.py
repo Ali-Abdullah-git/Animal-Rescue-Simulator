@@ -371,6 +371,9 @@ class Visualizer:
         shelter_labels = [label for label, _ in self._shelter_labels.values()]
         changing = vehicle_artists + animal_artists + shelter_labels + [live]
 
+        finished_text = "Finished. Press any key to return to the launcher."
+        state = {"done": False}
+
         def update(frame):
             delivered_all = set()
             picked_up = set()
@@ -394,13 +397,22 @@ class Visualizer:
                 label.set_text(f"{name}: {counts.get(sid, 0)}")
 
             lines.insert(1, f"Delivered {len(delivered_all)} / {len(needing)}")
+            if frame >= n - 1:
+                state["done"] = True
+                lines += ["", finished_text]
             live.set_text("\n".join(lines))
             return changing
 
+        def on_key(event):
+            # Keys do nothing while the animation runs; after it finishes, any key closes the window
+            if state["done"]:
+                plt.close(fig)
+
+        fig.canvas.mpl_connect("key_press_event", on_key)
+
         use_blit = self.blit and hasattr(fig.canvas, "restore_region")
         return FuncAnimation(fig, update, frames=n, interval=self.interval,
-                             repeat=True, blit=use_blit)
-
+                             repeat=False, blit=use_blit)
 
 if __name__ == "__main__":
     from instance import generate_instance
