@@ -5,9 +5,32 @@ Variables:   each animal that needs a shelter
 Domains:     shelters that accept the animal's species (overflow is always included)
 Constraints: shelter capacity, checked with Shelter.can_accept
 Objective:   fewest overflow placements first, then least total animal-to-shelter distance
+
+Tracing (used by the visualizer): solve() and greedy_assignment() accept an optional
+list `trace`. When given, each decision is appended as a tuple
+    (kind, animal_id, shelter_id, cost)
+where kind is one of:
+    TRACE_TRY       the solver is about to test shelter_id for animal_id
+    TRACE_ASSIGN    the placement is made
+    TRACE_REJECT    the tested shelter was refused (full, bound, or forward check failed)
+    TRACE_UNDO      the placement is removed again (backtrack)
+    TRACE_SOLUTION  a complete assignment became the best so far; cost = (overflow, distance)
+Tracing never changes the result.
 """
 
 import time
+
+TRACE_TRY = "try"
+TRACE_ASSIGN = "assign"
+TRACE_REJECT = "reject"
+TRACE_UNDO = "undo"
+TRACE_SOLUTION = "solution"
+
+
+def _emit(trace, kind, animal_id=None, shelter_id=None, cost=None):
+    """Appends one decision to the trace, if a trace was requested."""
+    if trace is not None:
+        trace.append((kind, animal_id, shelter_id, cost))
 
 
 def reset_shelters(problem):
@@ -38,10 +61,11 @@ def assignment_cost(problem, assignment, dist):
     return (overflow, distance)
 
 
-def greedy_assignment(problem, dist):
+def greedy_assignment(problem, dist, trace=None):
     """Baseline: the most severe animals go first, each to the nearest real shelter
     with room. Overflow is used only when no real shelter can take the animal.
-    Returns None if an animal cannot be placed at all."""
+    Returns None if an animal cannot be placed at all.
+    If `trace` is a list, each placement is appended as a TRACE_ASSIGN record."""
     reset_shelters(problem)
     overflow = find_overflow(problem)
     assignment = {}
@@ -64,6 +88,7 @@ def greedy_assignment(problem, dist):
 
         shelter.place(animal)
         assignment[animal.id] = shelter.id
+        _emit(trace, TRACE_ASSIGN, animal.id, shelter.id)
 
     reset_shelters(problem)
     return assignment
@@ -74,6 +99,7 @@ class CspSolver:
         self.stats = {"nodes": 0, "backtracks": 0, "runtime": 0.0}
         self.best_assignment = None
         self.best_cost = None
+        self.trace = None
 
     def select_variable(self, open_ids):
         """MRV (Minimum Remaining Values): the animal with the fewest legal shelters."""
@@ -115,12 +141,14 @@ class CspSolver:
         shelter.release(animal)
         del self.assigned[animal.id]
 
-    def solve(self, problem, dist):
-        """Returns {animal_id: shelter_id} with the lowest cost, or None if none exists."""
+    def solve(self, problem, dist, trace=None):
+        """Returns {animal_id: shelter_id} with the lowest cost, or None if none exists.
+        If `trace` is a list, every decision is appended to it (see module docstring)."""
         start = time.perf_counter()
         self.stats = {"nodes": 0, "backtracks": 0, "runtime": 0.0}
         self.best_assignment = None
         self.best_cost = None
+        self.trace = trace
 
         self.dist = dist
         self.shelters = {s.id: s for s in problem.shelters}
@@ -157,6 +185,7 @@ class CspSolver:
             if self.best_cost is None or cost < self.best_cost:
                 self.best_cost = cost
                 self.best_assignment = dict(self.assigned)
+                _emit(self.trace, TRACE_SOLUTION, cost=cost)
             return
 
         animal_id = self.select_variable(open_ids)
@@ -164,10 +193,12 @@ class CspSolver:
 
         for shelter_id in self.order_values(animal):
             shelter = self.shelters[shelter_id]
+            _emit(self.trace, TRACE_TRY, animal_id, shelter_id)
 
             # Safety check: forward checking should already guarantee this
             if not shelter.can_accept(animal):
                 self.stats["backtracks"] += 1
+                _emit(self.trace, TRACE_REJECT, animal_id, shelter_id)
                 continue
 
             new_overflow = overflow + (1 if shelter.is_overflow else 0)
@@ -180,18 +211,22 @@ class CspSolver:
                 and (new_overflow, new_distance) >= self.best_cost
             ):
                 self.stats["backtracks"] += 1
+                _emit(self.trace, TRACE_REJECT, animal_id, shelter_id)
                 continue
 
             shelter.place(animal)
             self.assigned[animal_id] = shelter_id
+            _emit(self.trace, TRACE_ASSIGN, animal_id, shelter_id)
 
             ok, removed = self.forward_check(shelter)
             if ok:
                 self._search(new_overflow, new_distance)
             else:
                 self.stats["backtracks"] += 1
+                _emit(self.trace, TRACE_REJECT, animal_id, shelter_id)
 
             self.undo(animal, shelter, removed)
+            _emit(self.trace, TRACE_UNDO, animal_id, shelter_id)
 
 
 def solve_assignment(problem, dist):
