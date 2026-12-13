@@ -17,6 +17,7 @@ All costs come from Problem.route_cost (through solution_cost) and Problem.evalu
 import copy
 import csv
 import itertools
+import math
 import os
 import time
 
@@ -40,6 +41,10 @@ EXACT_MAP_SIZE = 5
 # ---------------------------------------------------------------------------
 # Exact solver (tiny instances only)
 # ---------------------------------------------------------------------------
+
+class ExactSearchStopped(RuntimeError):
+    """An exact search ended before establishing an optimum."""
+
 
 def _assignment_fits(problem, assignment):
     """True if every animal can be placed in turn, using only Shelter methods.
@@ -91,7 +96,7 @@ def _valid_routes(animal_ids, capacity):
     yield from extend([], set(), set())
 
 
-def _best_group_route(problem, dist, assignment, vehicle_index, group_ids, cache):
+def _best_group_route(problem, dist, assignment, vehicle_index, group_ids, cache, check_budget):
     """Cheapest route (ending with RETURN) for one vehicle's animals. Cached by
     vehicle and by the shelter chosen for each of its animals."""
     vehicle = problem.vehicles[vehicle_index]
@@ -104,6 +109,8 @@ def _best_group_route(problem, dist, assignment, vehicle_index, group_ids, cache
     else:
         best = None
         for body in _valid_routes(sorted(group_ids), vehicle.capacity):
+            if check_budget is not None:
+                check_budget()
             route = body + [Event(RETURN)]
             cost = problem.route_cost(route, assignment, dist)
             if best is None or cost < best[1]:
@@ -114,10 +121,26 @@ def _best_group_route(problem, dist, assignment, vehicle_index, group_ids, cache
     return result
 
 
-def solve_exact(problem, dist):
-    """Returns the lowest-cost Solution. Raises ValueError for instances with
-    more than EXACT_HARD_LIMIT animals, and RuntimeError if the result fails
-    the feasibility or cost check."""
+def solve_exact(problem, dist, *, time_limit=None, should_cancel=None):
+    """Return a lowest-cost Solution after exhausting the search.
+
+    The optional time limit is in seconds; should_cancel is a zero-argument
+    predicate. Both raise ExactSearchStopped when the search must stop. The
+    experiment runner can omit both arguments to use its existing size limits.
+    """
+    if time_limit is not None and (not math.isfinite(time_limit) or time_limit <= 0):
+        raise ValueError("The exact search time limit must be positive and finite.")
+    deadline = None if time_limit is None else time.perf_counter() + time_limit
+
+    def check_budget():
+        if should_cancel is not None and should_cancel():
+            raise ExactSearchStopped("Exact search cancelled.")
+        if deadline is not None and time.perf_counter() >= deadline:
+            raise ExactSearchStopped(
+                f"Exact search reached its {time_limit:g}-second limit before proving an optimum."
+            )
+
+    budget = check_budget if deadline is not None or should_cancel is not None else None
     animals = [a for a in problem.animals if a.needs_shelter]
     if len(animals) > EXACT_HARD_LIMIT:
         raise ValueError(
@@ -139,6 +162,8 @@ def solve_exact(problem, dist):
     best_solution = None
 
     for choice in itertools.product(*domains):
+        if budget is not None:
+            budget()
         assignment = {a.id: sid for a, sid in zip(animals, choice)}
         if not _assignment_fits(problem, assignment):
             continue
@@ -146,6 +171,8 @@ def solve_exact(problem, dist):
         overflow = sum(1 for sid in choice if problem.shelter_map[sid].is_overflow)
 
         for split in itertools.product(range(vehicle_count), repeat=len(animals)):
+            if budget is not None:
+                budget()
             groups = [[] for _ in range(vehicle_count)]
             for animal, k in zip(animals, split):
                 groups[k].append(animal.id)
@@ -154,7 +181,7 @@ def solve_exact(problem, dist):
             total = w_over * overflow
             for k in range(vehicle_count):
                 route, cost = _best_group_route(
-                    problem, dist, assignment, k, groups[k], cache)
+                    problem, dist, assignment, k, groups[k], cache, budget)
                 routes.append(route)
                 total += cost
 
@@ -171,6 +198,8 @@ def solve_exact(problem, dist):
     if abs(check - best_total) > 1e-6:
         raise RuntimeError(f"solve_exact cost mismatch: {check} != {best_total}")
 
+    if budget is not None:
+        budget()
     return best_solution
 
 

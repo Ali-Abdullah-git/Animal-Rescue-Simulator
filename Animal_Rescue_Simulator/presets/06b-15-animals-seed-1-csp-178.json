@@ -1,0 +1,42 @@
+{
+  "format": "animal-rescue-preset",
+  "version": 1,
+  "name": "06B 15 Animals Seed 1 - CSP (178)",
+  "saved": "2026-12-13T11:51:09",
+  "summary": "25 x 25  \u00b7  15 animals  \u00b7  2 vans  \u00b7  seed 1  \u00b7  CSP / Hill",
+  "settings": {
+    "map_size": 25,
+    "seed": 1,
+    "search_seed": null,
+    "animals": 15,
+    "species_counts": null,
+    "severity_range": [
+      1,
+      3
+    ],
+    "vehicles": 2,
+    "van_capacities": [
+      2,
+      2
+    ],
+    "shelter_capacities": null,
+    "assignment": "csp",
+    "routing": "hill",
+    "w_dist": 1.0,
+    "w_sev": 1.0,
+    "w_over": 1000.0,
+    "pickup_time": 1.0,
+    "drop_time": 1.0,
+    "restarts": 3,
+    "perturb_moves": 5,
+    "iterations": 300,
+    "start_temp": 100.0,
+    "end_temp": 1.0,
+    "neighbour_max_tries": 50,
+    "transfer_max_tries": 30,
+    "cell": 0.5,
+    "fit": true,
+    "interval": 50,
+    "show_routes": true
+  }
+}
