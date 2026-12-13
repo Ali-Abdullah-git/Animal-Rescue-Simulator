@@ -21,6 +21,10 @@ Sections
   12b search tree: totals and the green path against the solver
   12c legend, link and tree styles (headless, no display needed)
   12d windows (skipped when there is no display)
+  12f assignment replay and selected search branches
+  13  exact interactive limits, presets, cancellation and timeout
+  14  paired comparisons, stored routes and exact benchmark
+  15  routing search trace, route graphs and Compare routing statistics
 """
 
 import matplotlib
@@ -561,7 +565,6 @@ probe_links = {"edge", "path", "complete", "faded"}
 check(probe_links == {key for key, *_ in TREE_LINE_LEGEND},
       "tree line legend does not list every link style")
 
-
 # ---------- 12d. Window checks (need a display; skipped when there is none) ----------
 try:
     viz = Visualizer()
@@ -641,6 +644,416 @@ check(anchored_scroll(26, 40, 0.0, 380, 400, 1000) == 0.0,
       "scroll is not clamped at the left edge")
 check(anchored_scroll(26, 40, 24.5, 100, 400, 1000) == 600.0,
       "scroll is not clamped at the right edge")
+
+# ---------- 12f. CSP replay keeps improvements and groups intervening events ----------
+from csp import TRACE_SOLUTION
+from visualize import ASSIGN_MAX_FRAMES, ASSIGN_PREVIEW_EVENTS, _assignment_frames
+
+small_problem, small_dist = make(5, 4, seed=0)
+small_trace = []
+small_assignment = CspSolver().solve(small_problem, small_dist, trace=small_trace)
+small_frames = _assignment_frames(small_problem, small_trace, small_assignment,
+                                  ASSIGN_MAX_FRAMES)
+check([frame["pos"] for frame in small_frames[:-1]] == list(range(1, len(small_trace) + 1)),
+      "short assignment replay skipped an event")
+check(small_frames[-1]["mode"] == "final" and
+      small_frames[-1]["committed"] == small_assignment,
+      "short assignment replay lost its final result")
+
+large_problem, large_dist = make(25, 15, seed=8)
+large_trace = []
+large_solver = CspSolver()
+large_assignment = large_solver.solve(large_problem, large_dist, trace=large_trace)
+large_frames = _assignment_frames(large_problem, large_trace, large_assignment,
+                                  ASSIGN_MAX_FRAMES)
+improvements = [(pos, event[3]) for pos, event in enumerate(large_trace, 1)
+                if event[0] == TRACE_SOLUTION]
+check(len(large_trace) > ASSIGN_MAX_FRAMES and len(improvements) > 1,
+      "large replay test needs a grouped search with multiple improvements")
+check([(frame["pos"], frame["best"]) for frame in large_frames if frame["mode"] == "solution"]
+      == improvements, "grouped replay dropped an improvement")
+check([frame["pos"] for frame in large_frames[:ASSIGN_PREVIEW_EVENTS]]
+      == list(range(1, ASSIGN_PREVIEW_EVENTS + 1)), "opening skipped a detailed event")
+check(sum(frame["span"] for frame in large_frames) == len(large_trace),
+      "grouped replay does not account for all search events")
+
+last_complete = {}
+summaries = 0
+for frame in large_frames:
+    if frame["mode"] == "solution":
+        last_complete = frame["committed"]
+        check(assignment_cost(large_problem, last_complete, large_dist) == frame["best"],
+              "improvement frame displays the wrong assignment")
+    elif frame["mode"] == "summary":
+        summaries += 1
+        check(frame["committed"] == last_complete and frame["tentative"] is None,
+              "summary frame displays a transient search branch")
+check(summaries > 0, "long search has no grouped frames")
+check(large_frames[-1]["mode"] == "final" and
+      large_frames[-1]["committed"] == large_assignment and
+      large_frames[-1]["best"] == large_solver.best_cost,
+      "grouped replay lost its final result")
+check((large_frames[-1]["tries"], large_frames[-1]["undone"], large_frames[-1]["pruned"]) ==
+      (large_solver.stats["tries"], large_solver.stats["placements"],
+       large_solver.stats["bound_prunes"]),
+      "grouped replay lost solver counts")
+
+selected_tree = SearchTree(large_trace, compact_after=ASSIGN_PREVIEW_EVENTS)
+check(selected_tree.sampled and not selected_tree.truncated and
+      selected_tree.cut_pos == len(large_trace), "sampled tree stops during the search")
+check([node.solution_at + 1 for node in selected_tree.solution_nodes]
+      == [pos for pos, _ in improvements], "sampled tree lost an improvement after the opening")
+_, _, final_counts = selected_tree.full_snapshot(len(large_trace))
+check(0 < final_counts["pruned"] < large_solver.stats["bound_prunes"] and
+      any(len(node.children) > 1 for node in selected_tree.nodes),
+      "sampled tree has no branching or pruning examples")
+
+full_tree = SearchTree(large_trace, limit=len(large_trace) + 1)
+original_nodes = {node.created: node for node in full_tree.nodes}
+check(all(node.parent.created == original_nodes[node.created].parent.created and
+          node.undone_at == original_nodes[node.created].undone_at and
+          node.resolved_at == original_nodes[node.created].resolved_at
+          for node in selected_tree.nodes[1:]), "sampling changed what happened on a branch")
+for frame in large_frames:
+    if frame["mode"] == "solution":
+        best_ids = selected_tree.best_path_ids(frame["pos"])
+        _, links, _ = selected_tree.full_snapshot(frame["pos"])
+        check({selected_tree.nodes[node_id].animal_id: selected_tree.nodes[node_id].shelter_id
+               for node_id in best_ids} == frame["committed"] and
+              all(links[node_id] == "complete" for node_id in best_ids),
+              "highlighted path differs from the complete assignment at the same frame")
+check(selected_tree.best_path_ids(improvements[-1][0]) ==
+      selected_tree.best_path_ids(len(large_trace)), "final tree lost its winning path")
+
+
+# ---------- 13. Exact interactive benchmark ----------
+from unittest.mock import patch
+from experiments import ExactSearchStopped
+from launcher import build_visualizer_args, default_settings, sanitize_settings
+from visualize import EXACT_DEMO_SECONDS, build_instance, build_run, run_options
+
+exact_opts = run_options(routing="exact", map_size=5, animals=4, vehicles=2, seed=0)
+exact_problem, exact_dist = build_run(exact_opts)
+benchmark_solution = solve_exact(exact_problem, exact_dist, time_limit=EXACT_DEMO_SECONDS)
+check(exact_problem.is_feasible(benchmark_solution) and
+      exact_problem.evaluate(benchmark_solution, exact_dist).total ==
+      exact_problem.evaluate(solve_exact(exact_problem, exact_dist), exact_dist).total,
+      "bounded exact run returned a different optimum")
+for invalid in ({"map_size": 25}, {"animals": 5}, {"vehicles": 4}, {"w_dist": float("inf")}):
+    try:
+        build_run({**exact_opts, **invalid})
+        check(False, "invalid interactive exact run was accepted")
+    except ValueError:
+        pass
+check(build_instance({**exact_opts, "map_size": 25}).map_instance.rows == 25,
+      "exact limits also disabled the launcher map preview")
+
+settings = default_settings()
+settings.update(exact_opts, van_capacities=[2, 2])
+roundtrip = sanitize_settings(settings)
+exact_args = build_visualizer_args(exact_opts)
+check(roundtrip["routing"] == "exact" and exact_args[exact_args.index("--routing") + 1] == "exact",
+      "exact mode did not survive launcher settings and command line")
+
+cancel_after_checks = iter([False] * 12 + [True])
+try:
+    solve_exact(exact_problem, exact_dist, should_cancel=lambda: next(cancel_after_checks, True))
+    check(False, "cancelled exact search returned an optimum")
+except ExactSearchStopped as error:
+    check("cancelled" in str(error).lower(), "exact cancellation reported the wrong reason")
+with patch("experiments.time.perf_counter", side_effect=[0, 0, 0, 1]):
+    try:
+        solve_exact(exact_problem, exact_dist, time_limit=0.5)
+        check(False, "timed out exact search returned an optimum")
+    except ExactSearchStopped as error:
+        check("before proving an optimum" in str(error), "exact timeout reported the wrong reason")
+
+# ---------- 14. Paired comparisons ----------
+import pickle
+from visualize import run_assignment as _visualize_run_assignment
+from compare import (ASSIGNMENT as COMPARE_ASSIGNMENT, ROUTING as COMPARE_ROUTING,
+                     PlanResult, ReplayTrace, SeedResult, _gap, run_comparison)
+
+pair_opts = run_options(map_size=25, animals=15, vehicles=2, seed=8,
+                        van_capacities=2, restarts=3, iterations=300)
+
+first = run_comparison(pair_opts, COMPARE_ASSIGNMENT, ("greedy", "csp"), "hill")[0]
+check([(p.cost.overflow_count, p.assignment_distance, p.cost.total) for p in first.plans]
+      == [(3, 258, 5687), (3, 188, 5704)],
+      "paired assignment run differs from the verified preset")
+for plan in first.plans:
+    check(plan.trace and first.problem.is_feasible(plan.solution),
+          "paired comparison lost a feasible plan or its trace")
+    for route in plan.solution.routes:
+        timeline = _timeline(first.problem, route, plan.solution.assignment, first.paths)
+        distance, _ = first.problem.walk(route, plan.solution.assignment, first.dist)
+        check(timeline[-1][3] == distance, "comparison replay travels a different route")
+
+check(SeedResult.__module__ == "compare" and PlanResult.__module__ == "compare",
+      "result classes must live in an importable module")
+restored = pickle.loads(pickle.dumps(first))
+check(restored.plans[0].cost.total == first.plans[0].cost.total,
+      "SeedResult does not survive pickling")
+
+two = run_comparison(pair_opts, COMPARE_ASSIGNMENT, ("greedy", "csp"), "hill", seeds=2)
+check([r.seed for r in two] == [pair_opts["seed"], pair_opts["seed"] + 1],
+      "consecutive seeds do not advance")
+
+with patch("compare.run_assignment", wraps=_visualize_run_assignment) as run_once:
+    routing_run = run_comparison(pair_opts, COMPARE_ROUTING, ("hill", "anneal"), "csp")[0]
+    check(run_once.call_count == 1, "routing comparison solved its shared assignment twice")
+hill, anneal = routing_run.plans
+check(hill.solution.assignment == anneal.solution.assignment and
+      hill.routing_stats["start_cost"] == anneal.routing_stats["start_cost"] and
+      hill.routing_stats["details"]["moves_tried"] == anneal.routing_stats["details"]["steps"],
+      "routing comparison did not match inputs and candidate-move budgets")
+check(hill.routing_stats["seed"] == anneal.routing_stats["seed"] == pair_opts["seed"],
+      "routing comparison used different search seeds")
+
+with patch("compare.TRACE_LIMIT", 2):
+    trace = ReplayTrace()
+    for event in range(4):
+        trace.append(event)
+    check(trace.omitted and not trace, "large replay trace was not safely discarded")
+
+exact_opts = run_options(routing="exact", map_size=5, animals=4, vehicles=2, seed=0)
+exact_run = run_comparison(exact_opts, COMPARE_ASSIGNMENT, ("greedy", "csp"), "hill",
+                           benchmark=True)[0]
+check(exact_run.benchmark is not None and exact_run.benchmark.cost.total == 177 and
+      all(plan.cost.total >= exact_run.benchmark.cost.total for plan in exact_run.plans),
+      "comparison exact benchmark does not match the known optimum")
+check(_gap(10, 0) == "+10 cost" and _gap(0, 0) == "optimal" and _gap(100, 100) == "optimal",
+      "gap text is incorrect")
+
+with patch("compare.solve_exact", side_effect=ExactSearchStopped("Exact budget expired.")):
+    timed = run_comparison(exact_opts, COMPARE_ASSIGNMENT, ("greedy", "csp"), "hill",
+                           benchmark=True)[0]
+check(len(timed.plans) == 2 and timed.benchmark is None and timed.benchmark_message,
+      "exact timeout discarded the paired heuristic results")
+
+# ---------- 15. Routing search trace, route graphs and Compare routing statistics ----------
+import tkinter as tk
+
+from search import (move_summary, STATUS_START, STATUS_IMPROVED, STATUS_ACCEPTED,
+                    STATUS_REJECTED, TRACE_RESTART, TRACE_COST, TRACE_CURRENT,
+                    TRACE_STATUS, TRACE_BEST, TRACE_MOVE, TRACE_TEMP)
+from route_trace import (CHART_COLORS, MOVE_ORDER, MoveTable, RouteChart, RouteProgress,
+                         best_steps, cost_range, nice_ticks, route_frames, route_legend)
+from compare import ROUTING as RT_ROUTING, ASSIGNMENT as RT_ASSIGNMENT
+from compare import run_comparison as rt_run_comparison
+from visualize import run_options as rt_run_options
+
+# 15a. Trace records against the search statistics (hill climbing)
+rt_p, rt_d = make(25, 6, veh=2, cap=2, seed=3, restarts=4)
+rt_asg = CspSolver().solve(rt_p, rt_d)
+rt_cfg = rt_p.config
+check(rt_cfg.restarts == 4, "config restarts not applied for routing trace test")
+
+_, rt_hs = optimize_routes_with_stats(rt_p, rt_asg, rt_d, method="hill", seed=5, iterations=200)
+rt_h = rt_hs["trace"]
+rt_hd = rt_hs["details"]
+check(len(rt_h) == rt_hs["evaluations"], "hill trace length differs from evaluations")
+check(len(rt_h) == 1 + rt_hd["restarts"] * (1 + rt_hd["iterations"]),
+      "hill trace length differs from the run structure")
+check(rt_hd["restarts"] == rt_cfg.restarts, "hill details restarts wrong")
+
+rt_bests = [r[TRACE_BEST] for r in rt_h]
+check(all(b2 <= b1 for b1, b2 in zip(rt_bests, rt_bests[1:])), "hill best cost rose")
+check(math.isclose(rt_h[-1][TRACE_BEST], rt_hs["final_cost"], rel_tol=1e-9, abs_tol=1e-9),
+      "hill final best differs from final_cost")
+check(sum(1 for r in rt_h if r[TRACE_STATUS] == STATUS_IMPROVED) == rt_hd["improving_moves"],
+      "hill improved count differs from improving_moves")
+check(not any(r[TRACE_STATUS] == STATUS_ACCEPTED for r in rt_h),
+      "hill accepted a worse move")
+check(sum(row["tried"] for row in move_summary(rt_h).values()) == rt_hd["moves_tried"],
+      "hill move summary differs from moves_tried")
+check(sum(1 for r in rt_h if r[TRACE_STATUS] == STATUS_START) == 1 + rt_hd["restarts"],
+      "hill start records wrong count")
+check(rt_h[0][TRACE_STATUS] == STATUS_START and rt_h[0][TRACE_RESTART] == 0,
+      "first hill record is not the initial start")
+for r in rt_h:
+    if r[TRACE_STATUS] == STATUS_IMPROVED:
+        check(r[TRACE_CURRENT] == r[TRACE_COST], "hill improvement not reflected in current")
+    if r[TRACE_STATUS] == STATUS_REJECTED:
+        check(r[TRACE_COST] >= r[TRACE_CURRENT] - 1e-9, "hill rejected a better candidate")
+
+# 15b. Trace records against the search statistics (annealing)
+_, rt_as = optimize_routes_with_stats(rt_p, rt_asg, rt_d, method="anneal", seed=5, iterations=200)
+rt_a = rt_as["trace"]
+rt_ad = rt_as["details"]
+check(len(rt_a) == rt_as["evaluations"] == 1 + rt_ad["steps"],
+      "anneal trace length differs from evaluations")
+check(sum(1 for r in rt_a if r[TRACE_STATUS] == STATUS_IMPROVED) == rt_ad["improving"],
+      "anneal improved count differs from details")
+check(sum(1 for r in rt_a if r[TRACE_STATUS] in (STATUS_IMPROVED, STATUS_ACCEPTED))
+      == rt_ad["accepted"], "anneal accepted count differs from details")
+check(sum(1 for r in rt_a if r[TRACE_STATUS] == STATUS_ACCEPTED) == rt_ad["equal_or_worse"],
+      "anneal worse-accepted count differs from details")
+rt_abests = [r[TRACE_BEST] for r in rt_a]
+check(all(b2 <= b1 for b1, b2 in zip(rt_abests, rt_abests[1:])), "anneal best cost rose")
+check(math.isclose(rt_a[-1][TRACE_BEST], rt_as["final_cost"], rel_tol=1e-9, abs_tol=1e-9),
+      "anneal final best differs from final_cost")
+
+rt_temps = [r[TRACE_TEMP] for r in rt_a[1:]]
+check(math.isclose(rt_temps[0], rt_cfg.start_temp, rel_tol=1e-12),
+      "anneal first temperature wrong")
+check(math.isclose(rt_temps[-1], rt_cfg.end_temp, rel_tol=1e-9),
+      "anneal last temperature wrong")
+check(all(t2 <= t1 for t1, t2 in zip(rt_temps, rt_temps[1:])), "anneal temperature rose")
+
+rt_prev = rt_a[0][TRACE_CURRENT]
+for r in rt_a[1:]:
+    status = r[TRACE_STATUS]
+    if status in (STATUS_IMPROVED, STATUS_ACCEPTED):
+        check(r[TRACE_CURRENT] == r[TRACE_COST],
+              "anneal accepted move not reflected in current")
+    elif status == STATUS_REJECTED:
+        check(r[TRACE_CURRENT] == rt_prev, "anneal rejected move changed the current cost")
+        check(r[TRACE_COST] > r[TRACE_CURRENT], "anneal rejected a non-worsening move")
+    rt_prev = r[TRACE_CURRENT]
+
+_, rt_gs = optimize_routes_with_stats(rt_p, rt_asg, rt_d, method="greedy")
+check(rt_gs["trace"] == [] and rt_gs["evaluations"] == 0,
+      "greedy routing should have no search trace")
+
+# 15c. Determinism and move kinds
+_, rt_hs2 = optimize_routes_with_stats(rt_p, rt_asg, rt_d, method="hill", seed=5, iterations=200)
+check(rt_hs2["trace"] == rt_h, "hill routing trace is not reproducible")
+_, rt_as2 = optimize_routes_with_stats(rt_p, rt_asg, rt_d, method="anneal", seed=5, iterations=200)
+check(rt_as2["trace"] == rt_a, "anneal routing trace is not reproducible")
+for name, trace_ in (("hill", rt_h), ("anneal", rt_a)):
+    for r in trace_:
+        if r[TRACE_STATUS] == STATUS_START:
+            check(r[TRACE_MOVE] == "-", f"{name} start record has a move")
+        else:
+            check(r[TRACE_MOVE] in MOVE_ORDER,
+                  f"{name} unknown move kind {r[TRACE_MOVE]!r}")
+
+# 15d. Chart helpers
+for n in (0, 1, 2, 50, 120, 121, 5000):
+    frames = route_frames(n, 120)
+    if n == 0:
+        check(frames == [], "route_frames(0) should be empty")
+        continue
+    check(frames[0] == 1 and frames[-1] == n, f"route_frames({n}) does not span the trace")
+    check(frames == sorted(set(frames)), f"route_frames({n}) is not increasing")
+    check(len(frames) <= 121, f"route_frames({n}) has too many frames")
+    check(all(1 <= f <= n for f in frames), f"route_frames({n}) out of range")
+check(route_frames(50, 120) == list(range(1, 51)), "short traces should show every record")
+
+rt_steps = best_steps(rt_h)
+check(rt_steps[0][0] == 0, "best_steps does not start at the first record")
+check(all(b2 < b1 for (_, b1), (_, b2) in zip(rt_steps, rt_steps[1:])),
+      "best_steps is not strictly decreasing")
+check(rt_steps[-1][1] == rt_h[-1][TRACE_BEST], "best_steps does not end at the final best")
+
+rt_lo, rt_hi = cost_range(rt_h)
+rt_costs = [r[TRACE_COST] for r in rt_h]
+check(rt_lo <= min(rt_costs) and rt_hi >= max(rt_costs) and rt_lo >= 0.0,
+      "cost_range does not cover the trace")
+check(cost_range([]) == (0.0, 1.0), "cost_range of an empty trace")
+
+rt_ticks, rt_step = nice_ticks(0.0, 1000.0, 5)
+check(rt_ticks[0] <= 0.0 and rt_ticks[-1] >= 1000.0, "nice_ticks does not cover the range")
+check(all(math.isclose(b - a, rt_step, rel_tol=1e-9) for a, b in zip(rt_ticks, rt_ticks[1:])),
+      "nice_ticks steps are uneven")
+rt_ticks2, _ = nice_ticks(5.0, 5.0)
+check(len(rt_ticks2) >= 2 and rt_ticks2[0] <= 5.0 <= rt_ticks2[-1],
+      "nice_ticks of a flat range")
+
+rt_legend = route_legend()
+check(len(rt_legend) == 5, "route legend should have five entries")
+check(all(colour in CHART_COLORS.values() for _label, colour in rt_legend),
+      "route legend uses colours outside the chart palette")
+
+# 15e. RouteProgress: stepwise and bulk totals agree
+rt_bulk = RouteProgress(rt_h).advance_to(len(rt_h)).summary()
+rt_step_by_step = RouteProgress(rt_h)
+for k in range(0, len(rt_h) + 1, 37):
+    rt_step_by_step.advance_to(k)
+rt_step_by_step.advance_to(len(rt_h))
+check(rt_step_by_step.summary() == rt_bulk, "stepwise progress differs from bulk progress")
+check(rt_bulk["evaluations"] == len(rt_h), "progress evaluations differ from trace length")
+check(rt_bulk["improved"] == rt_hd["improving_moves"],
+      "progress improved differs from details")
+check(rt_bulk["restarts"] == rt_hd["restarts"] - 1,
+      "progress restarts should count restarts after the first run")
+check(math.isclose(rt_bulk["best"], rt_hs["final_cost"], rel_tol=1e-9, abs_tol=1e-9),
+      "progress best differs from final cost")
+
+rt_back = RouteProgress(rt_h).advance_to(100)
+rt_back.advance_to(10)
+check(rt_back.summary() == RouteProgress(rt_h).advance_to(10).summary(),
+      "moving backwards did not reset the progress")
+check(rt_back.summary()["evaluations"] == 10, "backward progress wrong count")
+
+# 15f. Compare: routing traces, matched budgets, move summaries
+rt_cmp_opts = rt_run_options(map_size=25, animals=6, vehicles=2, seed=3, van_capacities=2,
+                             restarts=3, iterations=100)
+rt_res = rt_run_comparison(rt_cmp_opts, RT_ROUTING, ("hill", "anneal"), "csp")[0]
+rt_hp, rt_ap = rt_res.plans
+check(len(rt_hp.routing_stats["trace"]) == rt_hp.routing_stats["evaluations"],
+      "comparison hill trace length differs from evaluations")
+check(len(rt_ap.routing_stats["trace"]) == rt_ap.routing_stats["evaluations"],
+      "comparison anneal trace length differs from evaluations")
+check(rt_hp.routing_stats["details"]["moves_tried"]
+      == rt_ap.routing_stats["details"]["steps"] == 300,
+      "comparison did not give both searches the same candidate budget")
+check(rt_hp.solution.assignment == rt_ap.solution.assignment,
+      "routing comparison plans do not share the assignment")
+for plan in (rt_hp, rt_ap):
+    budget = (plan.routing_stats["details"].get("moves_tried")
+              or plan.routing_stats["details"].get("steps"))
+    tried = sum(row["tried"] for row in move_summary(plan.routing_stats["trace"]).values())
+    check(tried == budget, f"{plan.title} move summary differs from its budget")
+
+rt_assign_opts = rt_run_options(map_size=25, animals=6, vehicles=2, seed=3, van_capacities=2,
+                                restarts=3, iterations=100)
+rt_ares = rt_run_comparison(rt_assign_opts, RT_ASSIGNMENT, ("greedy", "csp"), "hill")[0]
+for plan in rt_ares.plans:
+    check(len(plan.routing_stats["trace"]) == plan.routing_stats["evaluations"],
+          f"{plan.title} assignment-comparison trace length wrong")
+
+# 15g. Tk widgets (skipped when there is no display)
+try:
+    rt_root = tk.Tk()
+except tk.TclError:
+    rt_root = None
+    print("Tk widget checks skipped: no display")
+
+if rt_root is not None:
+    try:
+        rt_root.geometry("900x600")
+        rt_chart = RouteChart(rt_root, rt_h, height=240, colors=CHART_COLORS)
+        rt_chart.pack(fill="both", expand=True)
+        rt_root.update()
+
+        s0 = rt_chart.show(0)
+        check(s0["evaluations"] == 0 and s0["best"] is None, "empty chart summary wrong")
+        mid = len(rt_h) // 2
+        s1 = rt_chart.show(mid)
+        check(s1 == RouteProgress(rt_h).advance_to(mid).summary(),
+              "chart summary differs from RouteProgress")
+        s2 = rt_chart.show(len(rt_h))
+        check(s2 == rt_bulk, "full chart summary differs from RouteProgress")
+        rt_chart.show(10)
+        check(rt_chart.show(10)["evaluations"] == 10, "chart did not move backwards")
+        rt_root.update()
+
+        rt_empty = RouteChart(rt_root, [], height=200)
+        rt_empty.pack(fill="x")
+        rt_root.update()
+        check(rt_empty.show(0)["evaluations"] == 0, "empty trace chart failed")
+
+        rt_table = MoveTable(rt_root, bg=CHART_COLORS["bg"], fg="#eef3f8", muted="#90a1b5",
+                             font_head=("Helvetica", 8, "bold"), font_body=("Helvetica", 9))
+        rt_table.pack(fill="x")
+        rt_table.show(s2["moves"])
+        rt_root.update()
+    except tk.TclError as err:
+        print("Tk widget checks skipped:", err)
+    finally:
+        rt_root.destroy()
 
 # ---------- Summary ----------
 print(f"FAILURES: {len(fails)}")

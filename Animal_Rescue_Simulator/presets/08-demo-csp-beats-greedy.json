@@ -1,0 +1,76 @@
+{
+  "format": "animal-rescue-preset",
+  "version": 1,
+  "name": "08 Demo - CSP beats Greedy",
+  "saved": "2026-12-13T16:32:35",
+  "summary": "5 x 5  \u00b7  4 animals  \u00b7  1 van  \u00b7  seed 495  \u00b7  CSP / Hill",
+  "settings": {
+    "map_size": 5,
+    "seed": 495,
+    "search_seed": null,
+    "animals": 4,
+    "species_counts": [
+      4,
+      0,
+      0
+    ],
+    "severity_range": [
+      1,
+      3
+    ],
+    "vehicles": 1,
+    "van_capacities": [
+      2
+    ],
+    "shelter_capacities": [
+      {
+        "shelter": 0,
+        "species": "bird",
+        "capacity": 0
+      },
+      {
+        "shelter": 0,
+        "species": "cat",
+        "capacity": 0
+      },
+      {
+        "shelter": 0,
+        "species": "dog",
+        "capacity": 2
+      },
+      {
+        "shelter": 1,
+        "species": "bird",
+        "capacity": 0
+      },
+      {
+        "shelter": 1,
+        "species": "cat",
+        "capacity": 0
+      },
+      {
+        "shelter": 1,
+        "species": "dog",
+        "capacity": 2
+      }
+    ],
+    "assignment": "csp",
+    "routing": "hill",
+    "w_dist": 1.0,
+    "w_sev": 1.0,
+    "w_over": 1000.0,
+    "pickup_time": 1.0,
+    "drop_time": 1.0,
+    "restarts": 10,
+    "perturb_moves": 5,
+    "iterations": 1000,
+    "start_temp": 100.0,
+    "end_temp": 1.0,
+    "neighbour_max_tries": 50,
+    "transfer_max_tries": 30,
+    "cell": 0.5,
+    "fit": true,
+    "interval": 150,
+    "show_routes": true
+  }
+}

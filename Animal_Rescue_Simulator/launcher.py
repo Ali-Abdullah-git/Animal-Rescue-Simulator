@@ -1,9 +1,25 @@
+# Animal Rescue Planner - launcher with Planner and Compare tabs
 """
 Animal Rescue Planner - launcher.
 
 Left: the settings panel. Right: a preview of the map for the current settings,
 with counts and the legend. Press Run, or Enter, to open the visualizer in its
 own window.
+
+Compare runs
+  * Select the Compare runs tab, or press Ctrl+M. Choose what to compare, then
+    press Run comparison. Each comparison opens in its own report window, the
+    same way Run opens the visualizer.
+  * Run python launcher.py --compare to start on the Compare runs tab.
+
+Presets
+  * Save the current settings under a name. Every setting is stored, including
+    the restart count, perturbation moves, iterations, search seeds and the
+    display options.
+  * Presets are JSON files in the presets/ folder next to this file, so they
+    survive closing the launcher. Click a preset to load it, then press Run.
+  * Import and Export move a preset to or from any other file.
+  * Recent runs are saved to recent_runs.json, so they survive a restart too.
 
 Settings rules
   * Every setting is held in one dictionary. Controls are created once and are
@@ -19,24 +35,42 @@ Settings rules
 Run with:  python launcher.py
 """
 
+import argparse
 import copy
+import json
+import math
+import multiprocessing
 import os
 import random
+import re
 import subprocess
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from collections import deque
+from datetime import datetime
 from functools import lru_cache
+from tkinter import filedialog, messagebox
 
 from interfaces import Map, ROAD, ROUGH_ROAD, WALL, BASE, SHELTER, OVERFLOW
+from experiments import EXACT
 from instance import load_grid, reachable_from
 from icons import SPECIES_COLORS, draw_paw, draw_house, draw_star
-from visualize import (DEFAULT_RUN, MAX_VEHICLES, SPECIES, VEHICLE_COLORS,
-                       build_instance, opts_to_argv, run_options, van_capacity_list)
+from visualize import (DEFAULT_RUN, MAX_VEHICLES, PLAN_METHODS, SPECIES, VEHICLE_COLORS,
+                       EXACT_DEMO_SCOPE, EXACT_DEMO_SECONDS, build_instance, exact_run_error,
+                       opts_to_argv, run_options, van_capacity_list, validate_run_options)
+from compare import ComparisonJob, ComparisonSetup, ComparisonWindow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VISUALIZER = os.path.join(HERE, "visualize.py")
+
+# Presets and recent runs are stored as JSON files next to this launcher
+PRESET_DIR = os.path.join(HERE, "presets")
+RECENT_FILE = os.path.join(HERE, "recent_runs.json")
+PRESET_FORMAT = "animal-rescue-preset"
+PRESET_VERSION = 1
+PRESET_NAME_MAX = 40
+PRESET_FILETYPES = (("Preset files", "*.json"), ("All files", "*.*"))
 
 # Severity is a delay weight on this fixed scale. The generator draws 1 to 3 by
 # default. Every severity control in this window uses these limits.
@@ -52,6 +86,7 @@ MAX_CELL_PX = 96                # keeps small maps from looking oversized
 PREVIEW_DEBOUNCE_MS = 30        # resizing the preview redraws once the drag settles
 VAN_CAP_MAX = 999               # upper limit for a van's capacity
 SHELTER_CAP_MAX = 9999          # upper limit for one species at one shelter
+SEED_MAX = 10 ** 9              # upper limit for a seed read from a preset
 INTERVAL_MIN, INTERVAL_MAX, INTERVAL_STEP = 20, 3000, 10
 
 # Palette: deep slate with signal orange, the colour of a rescue vest
@@ -67,7 +102,9 @@ FAINT = "#5f7086"
 ACCENT = "#ff7a2f"
 ACCENT_HOVER = "#ff9559"
 ACCENT_INK = "#1a0f06"
+BLUE = "#8fb8ff"
 OK = "#3fd29a"
+WARN = "#ffb547"
 DANGER = "#ff6b6b"
 BOARD_BG = "#070c12"
 STATUS_COLORS = {"muted": MUTED, "accent": ACCENT, "error": DANGER, "ok": OK}
@@ -110,7 +147,7 @@ COSTS = {
 }
 MAP_CHOICES = (("5 x 5", 5), ("25 x 25", 25), ("30 x 30", 30))
 MAP_NOTES = {
-    5: "Small map. The exact optimum is computed, so heuristics can be scored against it.",
+    5: "Small map with an optional exact benchmark.",
     25: "Large map. Methods are compared with each other.",
     30: "Largest map. Methods are compared with each other.",
 }
@@ -119,11 +156,12 @@ ASSIGN_NOTES = {
     "csp": "Fewest overflow placements first, then the shortest distances.",
     "greedy": "Most severe animals first, each to the nearest shelter with room.",
 }
-ROUTE_CHOICES = (("Hill", "hill"), ("Anneal", "anneal"), ("Greedy", "greedy"))
+ROUTE_CHOICES = (("Hill", "hill"), ("Anneal", "anneal"), ("Greedy", "greedy"), ("Exact", EXACT))
 ROUTE_NOTES = {
     "hill": "Keeps each change that lowers the route cost, with random restarts.",
     "anneal": "Sometimes accepts a worse change early on, to escape local optima.",
     "greedy": "No search. Animals are dealt to vans in turn; each van visits its nearest next stop.",
+    EXACT: f"Exact benchmark for {EXACT_DEMO_SCOPE}. Search limit {EXACT_DEMO_SECONDS} seconds.",
 }
 # key, title, hint, low, high, step, cast, routing methods that use it
 ADVANCED = (
@@ -230,11 +268,17 @@ def build_visualizer_args(opts, cell=None, interval=150, show_routes=True):
 
 def run_label(opts):
     seeds = f"seed {opts['seed']}"
-    if opts["search_seed"] is not None:
+    if opts["routing"] != EXACT and opts["search_seed"] is not None:
         seeds += f", search seed {opts['search_seed']}"
     return (f"{opts['map_size']} x {opts['map_size']}  \u00B7  {opts['animals']} animals  \u00B7  "
             f"{opts['vehicles']} van(s)  \u00B7  {seeds}  \u00B7  "
-            f"{ASSIGN_SHORT[opts['assignment']]} / {opts['routing'].title()}")
+            f"{plan_label(opts)}")
+
+
+def plan_label(settings):
+    if settings["routing"] == EXACT:
+        return "Exact benchmark"
+    return f"{ASSIGN_SHORT[settings['assignment']]} / {settings['routing'].title()}"
 
 
 def _fmt_float(value):
@@ -267,6 +311,288 @@ def _legend_icon(canvas, kind):
         draw_house(canvas, c, c, 6, PV_OVERFLOW)
     else:
         draw_paw(canvas, c, c, 5.2, SPECIES_COLORS[kind])
+
+
+# ---------------------------------------------------------------------------
+# Presets and recent runs, stored as JSON files.
+#
+# A preset file looks like this:
+#   {"format": "animal-rescue-preset", "version": 1, "name": "...",
+#    "saved": "...", "summary": "...", "settings": {...}}
+# Inside "settings" the shelter capacities are a list of
+#   {"shelter": 0, "species": "dog", "capacity": 2}
+# because JSON cannot use tuples as keys. Everything read from a file goes
+# through sanitize_settings(), so a damaged or hand-edited file cannot put the
+# panel into a state the controls cannot show.
+# ---------------------------------------------------------------------------
+
+# Numeric settings: key -> (low, high, cast). Taken from the panel's own limits.
+NUMERIC_FIELDS = {key: (low, high, cast) for key, _t, _h, low, high, _s, cast, _m in ADVANCED}
+NUMERIC_FIELDS.update({key: (low, high, float) for key, _t, _h, low, high, _s in COST_ROWS})
+NUMERIC_FIELDS.update({
+    "seed": (0, SEED_MAX, int),
+    "cell": (0.1, 10.0, float),
+    "interval": (INTERVAL_MIN, INTERVAL_MAX, int),
+})
+
+
+def _clamp(value, low, high):
+    return min(max(value, low), high)
+
+
+def _as_number(value, cast, key):
+    """Reads a number from a file value. Raises ValueError with a message."""
+    if isinstance(value, bool):
+        raise ValueError(f"'{key}' must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' must be a number.")
+    if not math.isfinite(number):
+        raise ValueError(f"'{key}' must be a finite number.")
+    return int(round(number)) if cast is int else number
+
+
+def clean_name(text):
+    """A single line of text, trimmed and no longer than PRESET_NAME_MAX."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:PRESET_NAME_MAX]
+
+
+def slugify(name):
+    """A file-name-safe version of a preset name. Letters from any alphabet are kept."""
+    slug = re.sub(r"[\W_]+", "-", name.lower()).strip("-")[:60]
+    return slug or "preset"
+
+
+def sanitize_settings(raw):
+    """Checks a settings dictionary read from a file and returns it in the form
+    the panel uses. Numbers are clamped to the limits the controls allow, unknown
+    keys are ignored, and anything missing takes its default. Raises ValueError
+    for values that cannot be repaired, such as a map size that does not exist."""
+    if not isinstance(raw, dict):
+        raise ValueError("The preset has no settings.")
+    out = default_settings()
+
+    map_size = raw.get("map_size", out["map_size"])
+    if map_size not in (5, 25, 30):
+        raise ValueError(f"Map size {map_size!r} is not 5, 25 or 30.")
+    out["map_size"] = map_size
+
+    for key, allowed in (("assignment", ("csp", "greedy")), ("routing", PLAN_METHODS)):
+        value = raw.get(key, out[key])
+        if value not in allowed:
+            raise ValueError(f"'{key}' must be one of: {', '.join(allowed)}.")
+        out[key] = value
+
+    for key, (low, high, cast) in NUMERIC_FIELDS.items():
+        if key in raw:
+            out[key] = _clamp(_as_number(raw[key], cast, key), low, high)
+
+    if raw.get("search_seed") is None:
+        out["search_seed"] = None
+    else:
+        out["search_seed"] = _clamp(_as_number(raw["search_seed"], int, "search_seed"),
+                                    0, SEED_MAX)
+
+    for key in ("fit", "show_routes"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValueError(f"'{key}' must be true or false.")
+            out[key] = raw[key]
+
+    cap = max_animals(out["map_size"])
+    counts = raw.get("species_counts")
+    if counts is None:
+        out["species_counts"] = None
+        out["animals"] = _clamp(_as_number(raw.get("animals", out["animals"]), int, "animals"),
+                                1, cap)
+    else:
+        if not isinstance(counts, list) or len(counts) != len(SPECIES):
+            raise ValueError("Species counts need three numbers: dog, cat, bird.")
+        values = [_as_number(c, int, "species_counts") for c in counts]
+        if any(v < 0 for v in values):
+            raise ValueError("Species counts cannot be negative.")
+        values = fit_counts(values, cap)
+        out["species_counts"] = values
+        out["animals"] = sum(values)
+
+    pair = raw.get("severity_range", out["severity_range"])
+    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+        raise ValueError("Severity range needs two numbers, lowest and highest.")
+    low = _clamp(_as_number(pair[0], int, "severity_range"), SEVERITY_MIN, SEVERITY_MAX)
+    high = _clamp(_as_number(pair[1], int, "severity_range"), SEVERITY_MIN, SEVERITY_MAX)
+    out["severity_range"] = (low, max(low, high))
+
+    vehicles = _clamp(_as_number(raw.get("vehicles", out["vehicles"]), int, "vehicles"),
+                      1, MAX_VEHICLES)
+    caps = raw.get("van_capacities", out["van_capacities"])
+    if isinstance(caps, list) and caps:
+        values = [_clamp(_as_number(c, int, "van_capacities"), 1, VAN_CAP_MAX) for c in caps]
+    elif isinstance(caps, (int, float)) and not isinstance(caps, bool):
+        values = [_clamp(_as_number(caps, int, "van_capacities"), 1, VAN_CAP_MAX)]
+    else:
+        raise ValueError("Van capacities must be one number or a list of numbers.")
+    out["vehicles"] = vehicles
+    out["van_capacities"] = (values + [values[-1]] * vehicles)[:vehicles]
+
+    overrides = raw.get("shelter_capacities")
+    if not overrides:
+        out["shelter_capacities"] = None
+    else:
+        if not isinstance(overrides, list):
+            raise ValueError("Shelter capacities must be a list.")
+        total = shelter_count(out["map_size"])
+        result = {}
+        for item in overrides:
+            if not isinstance(item, dict):
+                raise ValueError("Each shelter capacity must be an object.")
+            sid = _as_number(item.get("shelter"), int, "shelter")
+            species = item.get("species")
+            if species not in SPECIES:
+                raise ValueError(f"Unknown species {species!r} in shelter capacities.")
+            value = _clamp(_as_number(item.get("capacity"), int, "capacity"), 0, SHELTER_CAP_MAX)
+            if 0 <= sid < total:          # shelters that this map does not have are dropped
+                result[(sid, species)] = value
+        out["shelter_capacities"] = result or None
+
+    if out["end_temp"] > out["start_temp"]:
+        out["end_temp"] = out["start_temp"]
+
+    # The same checks the visualizer applies when it starts
+    validate_run_options(run_options(**{key: out[key] for key in DEFAULT_RUN}))
+    return out
+
+
+def settings_to_json(settings):
+    """The JSON-ready form of a settings dictionary (see the notes above)."""
+    data = copy.deepcopy(settings)
+    overrides = settings.get("shelter_capacities") or {}
+    data["shelter_capacities"] = [
+        {"shelter": sid, "species": species, "capacity": value}
+        for (sid, species), value in sorted(overrides.items())
+    ] or None
+    data["severity_range"] = [int(settings["severity_range"][0]),
+                              int(settings["severity_range"][1])]
+    return data
+
+
+def preset_summary(settings):
+    size = settings["map_size"]
+    vans = settings["vehicles"]
+    return (f"{size} x {size}  \u00B7  {settings['animals']} animals  \u00B7  "
+            f"{vans} van{'' if vans == 1 else 's'}  \u00B7  seed {settings['seed']}  \u00B7  "
+            f"{plan_label(settings)}")
+
+
+def preset_file_for(name):
+    return os.path.join(PRESET_DIR, slugify(name) + ".json")
+
+
+def unique_preset_path(name):
+    """A path in the preset folder that is not used yet: name.json, name-2.json, ..."""
+    base = slugify(name)
+    path = os.path.join(PRESET_DIR, base + ".json")
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(PRESET_DIR, f"{base}-{n}.json")
+        n += 1
+    return path
+
+
+def _write_json(path, data):
+    """Writes through a temporary file, so an interrupted save cannot leave half a file."""
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def write_preset_file(path, name, settings):
+    _write_json(path, {
+        "format": PRESET_FORMAT,
+        "version": PRESET_VERSION,
+        "name": name,
+        "saved": datetime.now().isoformat(timespec="seconds"),
+        "summary": preset_summary(settings),
+        "settings": settings_to_json(settings),
+    })
+
+
+def read_preset_file(path):
+    """Returns (name, settings) from a preset file. Raises ValueError with a message
+    that can be shown to the person."""
+    filename = os.path.basename(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except OSError as err:
+        raise ValueError(f"Could not read {filename}: {err.strerror or err}.")
+    except ValueError:
+        raise ValueError(f"{filename} is not a valid preset file.")
+
+    if not isinstance(data, dict) or data.get("format") != PRESET_FORMAT:
+        raise ValueError(f"{filename} is not an Animal Rescue preset.")
+    version = data.get("version", 0)
+    if not isinstance(version, int) or version > PRESET_VERSION:
+        raise ValueError(f"{filename} was saved by a newer version of the launcher.")
+    try:
+        settings = sanitize_settings(data.get("settings"))
+    except (TypeError, KeyError, AttributeError):
+        raise ValueError(f"{filename} has damaged settings.")
+    except ValueError as err:
+        raise ValueError(f"{filename}: {err}")
+    name = clean_name(data.get("name")) or os.path.splitext(filename)[0]
+    return name, settings
+
+
+def list_presets():
+    """Every readable preset in the preset folder, sorted by name. Unreadable
+    files are skipped, so one damaged file cannot hide the others."""
+    entries = []
+    if not os.path.isdir(PRESET_DIR):
+        return entries
+    for filename in os.listdir(PRESET_DIR):
+        if not filename.lower().endswith(".json"):
+            continue
+        path = os.path.join(PRESET_DIR, filename)
+        try:
+            name, settings = read_preset_file(path)
+        except ValueError:
+            continue
+        entries.append({"name": name, "path": path, "settings": settings,
+                        "summary": preset_summary(settings)})
+    entries.sort(key=lambda e: e["name"].lower())
+    return entries
+
+
+def load_recent_runs():
+    """The recent runs saved by the last session, most recent first."""
+    try:
+        with open(RECENT_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    runs = []
+    for item in data[:HISTORY_LIMIT]:
+        try:
+            settings = sanitize_settings(item.get("settings"))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        runs.append({"label": str(item.get("label", "Recent run")), "settings": settings})
+    return runs
+
+
+def save_recent_runs(entries):
+    _write_json(RECENT_FILE, [
+        {"label": entry["label"], "settings": settings_to_json(entry["settings"])}
+        for entry in entries
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +681,7 @@ class ScrollArea(tk.Frame):
     changes when the bar appears or disappears. The mouse wheel scrolls this
     area only while the pointer is over it."""
 
-    def __init__(self, parent, bg, width, height=400):
+    def __init__(self, parent, bg, width, height=400, *, bind_wheel=True):
         super().__init__(parent, bg=bg, width=width, height=height)
         self.pack_propagate(False)      # keep the requested width and height
         self._scrollable = False
@@ -372,9 +698,10 @@ class ScrollArea(tk.Frame):
         self.canvas.bind("<Configure>", self._sync)
         self.inner.bind("<Configure>", self._sync)
 
-        self.bind_all("<MouseWheel>", self._on_wheel, add="+")
-        self.bind_all("<Button-4>", self._on_wheel, add="+")
-        self.bind_all("<Button-5>", self._on_wheel, add="+")
+        if bind_wheel:
+            window = self.winfo_toplevel()
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                window.bind(event, self._on_wheel, add="+")
 
     def _sync(self, _event=None):
         cw = self.canvas.winfo_width()
@@ -693,27 +1020,55 @@ class Slider(tk.Canvas):
 
 
 class PillButton(tk.Canvas):
-    """A rounded button with a play triangle and a hover colour. The body is
-    created once; hovering only changes its colour.
+    """A rounded orange button with a play triangle. Its width follows its label,
+    and set_label() changes the label and the command together.
 
     Attributes use the _pb_ prefix on purpose. tkinter's Canvas already uses
     self._w for the widget's Tcl path, so reusing that name breaks every call."""
 
-    def __init__(self, parent, text, command, width, height, bg, fill, hover, fg):
-        super().__init__(parent, width=width, height=height, bg=bg,
+    HEIGHT = 44
+
+    def __init__(self, parent, text, command, bg, fill, hover, fg):
+        super().__init__(parent, height=self.HEIGHT, width=120, bg=bg,
                          highlightthickness=0, cursor="hand2")
-        self._pb_cmd = command
+        self._pb_bg = bg
         self._pb_fill = fill
         self._pb_hover = hover
-        self._pb_body = round_rect(self, 1, 1, width - 1, height - 1, height / 2 - 1,
-                                   fill=fill, outline="")
-        cx, cy = width / 2, height / 2
-        self.create_polygon(cx - 24, cy - 8, cx - 24, cy + 8, cx - 12, cy,
-                            fill=fg, outline="")
-        self.create_text(cx - 6, cy, text=text, anchor="w", fill=fg, font=display_font(12))
+        self._pb_fg = fg
+        self._pb_cmd = command
+        self._pb_text = text
+        self._pb_font = display_font(12)
+        self._pb_hot = False
+        self._pb_body = None
         self.bind("<Button-1>", lambda e: self._pb_cmd())
-        self.bind("<Enter>", lambda e: self.itemconfigure(self._pb_body, fill=self._pb_hover))
-        self.bind("<Leave>", lambda e: self.itemconfigure(self._pb_body, fill=self._pb_fill))
+        self.bind("<Enter>", lambda e: self._pb_set_hot(True))
+        self.bind("<Leave>", lambda e: self._pb_set_hot(False))
+        self._pb_draw()
+
+    def set_label(self, text, command):
+        self._pb_text = text
+        self._pb_cmd = command
+        self._pb_draw()
+
+    def _pb_draw(self):
+        measure = tkfont.Font(root=self, font=self._pb_font).measure(self._pb_text)
+        width = int(44 + measure + 26)
+        height = self.HEIGHT
+        self.delete("all")
+        self.configure(width=width)
+        self._pb_body = round_rect(self, 1, 1, width - 1, height - 1, height / 2 - 1,
+                                   fill=self._pb_hover if self._pb_hot else self._pb_fill,
+                                   outline="")
+        cy = height / 2
+        self.create_polygon(22, cy - 8, 22, cy + 8, 34, cy, fill=self._pb_fg, outline="")
+        self.create_text(44, cy, text=self._pb_text, anchor="w", fill=self._pb_fg,
+                         font=self._pb_font)
+
+    def _pb_set_hot(self, flag):
+        self._pb_hot = bool(flag)
+        if self._pb_body is not None:
+            self.itemconfigure(self._pb_body,
+                               fill=self._pb_hover if self._pb_hot else self._pb_fill)
 
 
 class SeedEntry(tk.Frame):
@@ -759,6 +1114,29 @@ class SeedEntry(tk.Frame):
             self.on_commit(number)
         else:
             self.var.set(str(self.value))
+
+
+def flat_button(parent, text, command, primary=False):
+    """A small rounded-look label button. Primary buttons are orange."""
+    base = ACCENT if primary else SURFACE_3
+    hover = ACCENT_HOVER if primary else BORDER
+    fg = ACCENT_INK if primary else TEXT
+    label = tk.Label(parent, text=text, font=body_font(10, "bold"), bg=base, fg=fg,
+                     padx=14, pady=6, cursor="hand2")
+    label.bind("<Button-1>", lambda e: command())
+    label.bind("<Enter>", lambda e: label.configure(bg=hover))
+    label.bind("<Leave>", lambda e: label.configure(bg=base))
+    return label
+
+
+def text_link(parent, text, command, bg=SURFACE):
+    """An orange text link, the same style as the Random link under the seed."""
+    link = tk.Label(parent, text=text, font=body_font(9, "bold"), fg=ACCENT, bg=bg,
+                    cursor="hand2")
+    link.bind("<Button-1>", lambda e: command())
+    link.bind("<Enter>", lambda e: link.configure(fg=ACCENT_HOVER))
+    link.bind("<Leave>", lambda e: link.configure(fg=ACCENT))
+    return link
 
 
 # ---------------------------------------------------------------------------
@@ -862,13 +1240,16 @@ class SettingsPanel(tk.Frame):
         super().__init__(parent, bg=BG)
         self.on_change = on_change        # called after a change that affects the instance
         self.on_history = on_history      # called with an entry when a recent run is picked
-        self.notify = notify              # called with a message for the status line
+        self.notify = notify              # called with a message and a kind for the status line
         self.s = default_settings()
         self.problem = None               # the instance for the current settings, or None
         self._adv_open = False
         self._sections = []
         self._shown_shelters = None
         self._history_entries = []
+        self._loaded = None               # {"name", "path", "snapshot"} of the loaded preset
+        self._preset_entries = []
+        self._preset_rows = []
 
         self.area = ScrollArea(self, bg=BG, width=LEFT_WIDTH)
         self.area.pack(fill="both", expand=True)
@@ -877,6 +1258,7 @@ class SettingsPanel(tk.Frame):
                  font=body_font(9), fg=FAINT, bg=BG, anchor="w").pack(fill="x", padx=2,
                                                                        pady=(0, 12))
 
+        self._build_presets(inner)
         self._build_map(inner)
         self._build_seeds(inner)
         self._build_animals(inner)
@@ -887,6 +1269,8 @@ class SettingsPanel(tk.Frame):
         self._build_routing(inner)
         self._build_display(inner)
         self._build_history(inner)
+        self.reload_presets()
+        self._fill_suggested_name()
         self.sync()
 
     # ----- public API -----
@@ -904,8 +1288,11 @@ class SettingsPanel(tk.Frame):
         return copy.deepcopy(self.s)
 
     def load(self, settings):
+        """Shows the given settings. Any loaded preset is forgotten, because the
+        settings no longer match it. Preset loading sets it again afterwards."""
         self.s = copy.deepcopy(settings)
         self.s["severity_range"] = self._severity_pair()
+        self._loaded = None
         self.sync()
 
     def show_problem(self, problem):
@@ -929,6 +1316,12 @@ class SettingsPanel(tk.Frame):
         elif sec.outer.winfo_manager():
             sec.outer.pack_forget()
 
+    def preset_count(self):
+        return len(self._preset_entries)
+
+    def loaded_name(self):
+        return self._loaded["name"] if self._loaded else None
+
     # ----- change handling -----
 
     def sync(self):
@@ -942,6 +1335,7 @@ class SettingsPanel(tk.Frame):
         self._sync_costs()
         self._sync_routing()
         self._sync_display()
+        self._sync_presets()
         for sec in self._sections:
             sec.apply()
 
@@ -963,6 +1357,219 @@ class SettingsPanel(tk.Frame):
             if all(self.s[k] == v for k, v in values.items()):
                 return name
         return None
+
+    # ----- presets -----
+
+    def _build_presets(self, parent):
+        sec = self._new_section(parent, "Presets", "Saved in presets/", gap=10)
+        sec.add(note_label(sec.body,
+                           "Stores every setting, including restarts and search options. "
+                           "Click a preset to load it, then press Run."))
+
+        bar = tk.Frame(sec.body, bg=SURFACE)
+        sec.add(bar)
+        self.preset_name = tk.Entry(bar, font=body_font(10, "bold"), bg=TRACK, fg=TEXT,
+                                    insertbackground=TEXT, relief="flat", highlightthickness=1,
+                                    highlightbackground=BORDER, highlightcolor=ACCENT)
+        self.preset_name.pack(side="left", fill="x", expand=True, ipady=5)
+        self.preset_name.bind("<Return>", self._on_save_key)
+        flat_button(bar, "Save", self.save_preset, primary=True).pack(side="left", padx=(8, 0))
+
+        self.loaded_label = tk.Label(sec.body, text="", font=body_font(9, "bold"), fg=FAINT,
+                                     bg=SURFACE, anchor="w", height=1)
+        sec.add(self.loaded_label)
+
+        self._preset_list = tk.Frame(sec.body, bg=SURFACE)
+        sec.add(self._preset_list)
+
+        foot = tk.Frame(sec.body, bg=SURFACE)
+        sec.add(foot)
+        text_link(foot, "Import preset\u2026", self.import_preset).pack(side="left")
+        text_link(foot, "Export current\u2026", self.export_preset).pack(side="right")
+
+    def reload_presets(self):
+        """Reads the preset folder again. Called at start-up and after any change to it."""
+        self._preset_entries = list_presets()
+        self._render_presets()
+
+    def _render_presets(self):
+        for child in self._preset_list.winfo_children():
+            child.destroy()
+        self._preset_rows = []
+        if not self._preset_entries:
+            tk.Label(self._preset_list,
+                     text="No presets yet. Set up a scenario, give it a name, and press Save.",
+                     font=body_font(9), fg=MUTED, bg=SURFACE, anchor="w", justify="left",
+                     wraplength=300).pack(fill="x", pady=(2, 4))
+        for entry in self._preset_entries:
+            self._preset_rows.append(self._make_row(entry))
+        self._sync_presets()
+
+    def _make_row(self, entry):
+        frame = tk.Frame(self._preset_list, bg=SURFACE_2, cursor="hand2")
+        frame.pack(fill="x", pady=(0, 6))
+        stripe = tk.Frame(frame, bg=SURFACE_2, width=3)
+        stripe.pack(side="left", fill="y")
+        body = tk.Frame(frame, bg=SURFACE_2)
+        body.pack(side="left", fill="x", expand=True, padx=(10, 0), pady=8)
+        name = tk.Label(body, text=entry["name"], font=body_font(10, "bold"), fg=TEXT,
+                        bg=SURFACE_2, anchor="w", cursor="hand2")
+        name.pack(anchor="w")
+        summary = tk.Label(body, text=entry["summary"], font=body_font(8), fg=MUTED,
+                           bg=SURFACE_2, anchor="w", justify="left", wraplength=270,
+                           cursor="hand2")
+        summary.pack(anchor="w", pady=(1, 0))
+        delete = tk.Label(frame, text="\u00D7", font=display_font(14), fg=FAINT, bg=SURFACE_2,
+                          cursor="hand2", padx=12)
+        delete.pack(side="right", fill="y")
+
+        row = {"entry": entry, "frame": frame, "stripe": stripe, "body": body,
+               "name": name, "summary": summary, "delete": delete, "hover": False}
+        for widget in (frame, stripe, body, name, summary):
+            widget.bind("<Button-1>", lambda e, r=row: self._pick_preset(r["entry"]))
+            widget.bind("<Enter>", lambda e, r=row: self._set_hover(r, True))
+            widget.bind("<Leave>", lambda e, r=row: self.after(20, lambda: self._check_hover(r)))
+        delete.bind("<Button-1>", lambda e, r=row: self._delete_preset(r["entry"]))
+        delete.bind("<Enter>", lambda e: delete.config(fg=DANGER))
+        delete.bind("<Leave>", lambda e: delete.config(fg=FAINT))
+        return row
+
+    def _set_hover(self, row, on):
+        row["hover"] = on
+        self._paint_row(row)
+
+    def _check_hover(self, row):
+        """Clears the hover once the pointer has left the whole row, not just one child."""
+        try:
+            if not row["frame"].winfo_exists() or not row["hover"]:
+                return
+            widget = self.winfo_containing(self.winfo_pointerx(), self.winfo_pointery())
+        except (KeyError, tk.TclError):
+            widget = None
+        inside = False
+        while widget is not None:
+            if widget is row["frame"]:
+                inside = True
+                break
+            widget = widget.master
+        if not inside:
+            self._set_hover(row, False)
+
+    def _paint_row(self, row):
+        active = self._loaded is not None and self._loaded["path"] == row["entry"]["path"]
+        bg = SURFACE_3 if (row["hover"] or active) else SURFACE_2
+        for widget in (row["frame"], row["body"], row["name"], row["summary"], row["delete"]):
+            widget.config(bg=bg)
+        row["stripe"].config(bg=ACCENT if active else bg)
+        row["name"].config(fg=ACCENT if active else TEXT)
+
+    def _sync_presets(self):
+        loaded = self._loaded
+        if loaded is None:
+            text, color = "No preset loaded", FAINT
+        elif settings_to_json(self.s) != loaded["snapshot"]:
+            text, color = f"Loaded \u2018{loaded['name']}\u2019, changed", WARN
+        else:
+            text, color = f"Loaded \u2018{loaded['name']}\u2019", OK
+        self.loaded_label.config(text=text, fg=color)
+        for row in self._preset_rows:
+            self._paint_row(row)
+
+    def _suggest_name(self):
+        taken = {e["name"].lower() for e in self._preset_entries}
+        n = len(self._preset_entries) + 1
+        while f"preset {n}" in taken:
+            n += 1
+        return f"Preset {n}"
+
+    def _fill_suggested_name(self):
+        self.preset_name.delete(0, "end")
+        self.preset_name.insert(0, self._suggest_name())
+
+    def _apply_preset(self, settings, name, path):
+        self.load(settings)
+        self._loaded = {"name": name, "path": path, "snapshot": settings_to_json(self.s)}
+        self.sync()
+        self.on_change()
+
+    def _pick_preset(self, entry):
+        self._apply_preset(entry["settings"], entry["name"], entry["path"])
+        self.notify(f"Loaded preset \u2018{entry['name']}\u2019. Press Run to open it.", "accent")
+
+    def _on_save_key(self, _event):
+        self.save_preset()
+        return "break"              # Enter in the name box saves; it does not also run
+
+    def save_preset(self):
+        name = clean_name(self.preset_name.get()) or self._suggest_name()
+        path = preset_file_for(name)
+        if os.path.exists(path) and not messagebox.askyesno(
+                "Replace preset",
+                f"A preset named \u2018{name}\u2019 already exists.\n\n"
+                "Replace it with the current settings?",
+                parent=self):
+            return
+        settings = self.all_settings()
+        try:
+            write_preset_file(path, name, settings)
+        except OSError as err:
+            self.notify(f"Could not save the preset: {err}", "error")
+            return
+        self.preset_name.delete(0, "end")
+        self.preset_name.insert(0, name)
+        self._loaded = {"name": name, "path": path, "snapshot": settings_to_json(settings)}
+        self.reload_presets()
+        self.notify(f"Saved preset \u2018{name}\u2019.", "ok")
+
+    def _delete_preset(self, entry):
+        if not messagebox.askyesno(
+                "Delete preset",
+                f"Delete the preset \u2018{entry['name']}\u2019? This cannot be undone.",
+                parent=self):
+            return
+        try:
+            os.remove(entry["path"])
+        except OSError as err:
+            self.notify(f"Could not delete the preset: {err}", "error")
+            return
+        if self._loaded is not None and self._loaded["path"] == entry["path"]:
+            self._loaded = None
+        self.reload_presets()
+        self.notify(f"Deleted preset \u2018{entry['name']}\u2019.", "muted")
+
+    def import_preset(self):
+        start = PRESET_DIR if os.path.isdir(PRESET_DIR) else HERE
+        path = filedialog.askopenfilename(parent=self, title="Import a preset",
+                                          initialdir=start, filetypes=PRESET_FILETYPES)
+        if not path:
+            return
+        try:
+            name, settings = read_preset_file(path)
+            in_library = os.path.dirname(os.path.abspath(path)) == os.path.abspath(PRESET_DIR)
+            target = path if in_library else unique_preset_path(name)
+            if not in_library:
+                write_preset_file(target, name, settings)
+        except (ValueError, OSError) as err:
+            self.notify(str(err), "error")
+            return
+        self._apply_preset(settings, name, target)
+        self.reload_presets()
+        self.notify(f"Imported preset \u2018{name}\u2019 into the library.", "ok")
+
+    def export_preset(self):
+        name = clean_name(self.preset_name.get()) or self._suggest_name()
+        path = filedialog.asksaveasfilename(parent=self, title="Export the current settings",
+                                            defaultextension=".json",
+                                            initialfile=slugify(name) + ".json",
+                                            filetypes=PRESET_FILETYPES)
+        if not path:
+            return
+        try:
+            write_preset_file(path, name, self.all_settings())
+        except OSError as err:
+            self.notify(f"Could not export the preset: {err}", "error")
+            return
+        self.notify(f"Exported \u2018{name}\u2019 to {os.path.basename(path)}.", "ok")
 
     # ----- map -----
 
@@ -1006,9 +1613,11 @@ class SettingsPanel(tk.Frame):
     def _sync_seeds(self):
         s = self.s
         separate = s["search_seed"] is not None
+        uses_search_seed = s["routing"] != EXACT
         self.seed_entry.set_value(s["seed"])
         self.separate_toggle.set_value(separate)
-        self.seed_sec.show(self.search_row.frame, separate)
+        self.seed_sec.show(self.separate_row.frame, uses_search_seed)
+        self.seed_sec.show(self.search_row.frame, uses_search_seed and separate)
         self.search_entry.set_value(s["search_seed"] if separate else s["seed"])
 
     def _on_separate(self, on):
@@ -1027,7 +1636,7 @@ class SettingsPanel(tk.Frame):
     def _severity_clamped(self, label, requested, applied):
         self.notify(f"{label}: {requested:g} is outside the allowed range, so {applied} was used. "
                     f"Severity runs from {SEVERITY_MIN} to {SEVERITY_MAX}, and the two limits "
-                    f"cannot cross.")
+                    f"cannot cross.", "accent")
 
     def _build_animals(self, parent):
         sec = self._new_section(parent, "Animals and severity")
@@ -1300,18 +1909,23 @@ class SettingsPanel(tk.Frame):
 
     def _build_assign(self, parent):
         sec = self._new_section(parent, "Assignment")
+        self.assign_sec = sec
         self.assign_seg = sec.add(Segmented(sec.body, ASSIGN_CHOICES, self.s["assignment"],
                                             lambda key: self._set("assignment", key)))
         self.assign_hint = sec.add(note_label(sec.body, ""))
 
     def _sync_assign(self):
-        self.assign_seg.set_value(self.s["assignment"])
-        self.assign_hint.config(text=ASSIGN_NOTES[self.s["assignment"]])
+        method = self.s["assignment"]
+        exact = self.s["routing"] == EXACT
+        self.assign_sec.show(self.assign_seg, not exact)
+        self.assign_seg.set_value(method)
+        self.assign_hint.config(text=("Exact chooses shelters and vehicle routes together."
+                                      if exact else ASSIGN_NOTES[method]))
 
     # ----- routing -----
 
     def _build_routing(self, parent):
-        sec = self._new_section(parent, "Routing search")
+        sec = self._new_section(parent, "Plan method")
         self.route_sec = sec
         self.route_seg = sec.add(Segmented(sec.body, ROUTE_CHOICES, self.s["routing"],
                                            lambda key: self._set("routing", key)))
@@ -1345,9 +1959,10 @@ class SettingsPanel(tk.Frame):
         method = s["routing"]
         sec = self.route_sec
         self.route_seg.set_value(method)
-        self.route_hint.config(text=ROUTE_NOTES[method])
+        error = exact_run_error(s)
+        self.route_hint.config(text=error or ROUTE_NOTES[method], fg=DANGER if error else MUTED)
 
-        search = method != "greedy"
+        search = method in ("hill", "anneal")
         sec.show(self.effort_title, search)
         sec.show(self.effort_box, search)
         sec.show(self.adv_head, search)
@@ -1365,10 +1980,6 @@ class SettingsPanel(tk.Frame):
             show = search and self._adv_open and method in methods
             sec.show(row.frame, show)
             stepper.set_value(s[key])
-
-    def _on_routing(self, key):
-        self.s["routing"] = key
-        self._changed()
 
     def _on_effort(self, name):
         self.s.update(EFFORT[name])
@@ -1474,7 +2085,7 @@ class SettingsPanel(tk.Frame):
 class Launcher(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Animal Rescue Planner")
+        self.title("Animal Rescue Planner · Planner + Compare")
         self.configure(bg=BG)
         self.minsize(*MIN_WINDOW)
         self._fullscreen = False
@@ -1484,35 +2095,46 @@ class Launcher(tk.Tk):
         self._last = None                 # (size, problem, error) for the preview
         self._board_key = None            # geometry the terrain was last drawn at
         self._preview_job = None
-        self.history = deque(maxlen=HISTORY_LIMIT)
+        self._active_tab = "planner"
+        self.report_windows = []          # open comparison report windows
+        self.history = deque(load_recent_runs(), maxlen=HISTORY_LIMIT)
 
         # The header and footer are packed before the body, so the body can
         # never push them off screen.
         self._build_header()
         self._build_footer()
 
-        body = tk.Frame(self, bg=BG)
-        body.pack(fill="both", expand=True, padx=24, pady=(18, 18))
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
+        self.workspace = tk.Frame(self, bg=BG)
+        self.workspace.pack(fill="both", expand=True)
 
+        self.planner_page = tk.Frame(self.workspace, bg=BG)
+        self.planner_page.columnconfigure(1, weight=1)
+        self.planner_page.rowconfigure(0, weight=1)
         self.panel = SettingsPanel(
-            body,
+            self.planner_page,
             on_change=self._refresh,
             on_history=self._apply,
-            notify=lambda text: self.set_status(text, "accent"),
+            notify=lambda text, kind="accent": self.set_status(text, kind),
         )
         self.panel.grid(row=0, column=0, sticky="ns", padx=(0, 20))
-        self.right = tk.Frame(body, bg=BG)
+        self.panel.set_history(list(self.history))
+        self.right = tk.Frame(self.planner_page, bg=BG)
         self.right.grid(row=0, column=1, sticky="nsew")
         self._build_preview(self.right)
 
-        self.bind("<Return>", lambda e: self.run())
+        self.compare_setup = ComparisonSetup(self.workspace, on_run=self._open_comparison)
+
+        self.bind("<Return>", self._run_active_tab)
+        self.bind("<Control-m>", lambda e: self.compare())
         self.bind("<F11>", lambda e: self.set_fullscreen(not self._fullscreen))
         self.bind("<Escape>", lambda e: self.set_fullscreen(False))
 
+        self._show_tab("planner")
         self._refresh()
-        self.set_status("Ready. Pick a scenario, then press Run.", "muted")
+        count = self.panel.preset_count()
+        plural = "" if count == 1 else "s"
+        self.set_status(f"Ready. {count} saved preset{plural}. Pick one, or set up a scenario, "
+                        f"then choose Run or Compare.", "muted")
         self._place_window()
 
     # ----- window -----
@@ -1533,25 +2155,24 @@ class Launcher(tk.Tk):
 
     def _build_header(self):
         head = tk.Frame(self, bg=BG)
-        head.pack(side="top", fill="x", padx=24, pady=(20, 18))
+        head.pack(side="top", fill="x", padx=24, pady=(20, 12))
 
+        pills = tk.Frame(head, bg=BG)
+        pills.pack(side="right", anchor="n", pady=4)
+        self.seed_pill = tk.Label(pills, text="", font=body_font(9, "bold"), fg=MUTED,
+                                  bg=SURFACE_2, padx=12, pady=6, width=14)
+        self.seed_pill.pack(side="right", padx=(12, 0))
         logo = tk.Canvas(head, width=42, height=42, bg=BG, highlightthickness=0)
         logo.pack(side="left")
         round_rect(logo, 0, 0, 42, 42, 12, fill=ACCENT, outline="")
         draw_star(logo, 21, 22, 13, ACCENT_INK)
 
         titles = tk.Frame(head, bg=BG)
-        titles.pack(side="left", padx=(14, 0))
+        titles.pack(side="left", padx=(14, 12))
         tk.Label(titles, text="Animal Rescue Planner", font=display_font(20),
                  fg=TEXT, bg=BG).pack(anchor="w")
         tk.Label(titles, text="Assign animals to shelters, then route the vehicles to collect them.",
                  font=body_font(10), fg=MUTED, bg=BG).pack(anchor="w", pady=(1, 0))
-
-        pills = tk.Frame(head, bg=BG)
-        pills.pack(side="right", anchor="n", pady=4)
-        self.seed_pill = tk.Label(pills, text="", font=body_font(9, "bold"), fg=MUTED,
-                                  bg=SURFACE_2, padx=12, pady=6, width=14)
-        self.seed_pill.pack(side="left")
 
     def _build_footer(self):
         # Packed bottom-first: the bar goes to the very bottom, then the rule
@@ -1564,12 +2185,16 @@ class Launcher(tk.Tk):
         inner.pack(fill="x", padx=24, pady=12)
 
         # Right-hand items are packed first, so they keep their place when the
-        # status text is long.
-        self.run_btn = PillButton(inner, "Run", self.run, width=148, height=44,
-                                  bg=SURFACE, fill=ACCENT, hover=ACCENT_HOVER, fg=ACCENT_INK)
+        # status text is long. Their labels change with the tab (see _sync_footer).
+        self.run_btn = PillButton(inner, "Run", self.run, bg=SURFACE, fill=ACCENT,
+                                  hover=ACCENT_HOVER, fg=ACCENT_INK)
         self.run_btn.pack(side="right")
-        tk.Label(inner, text="Enter runs   \u00B7   F11 fullscreen   \u00B7   Esc leaves fullscreen",
-                 font=body_font(9), fg=FAINT, bg=SURFACE).pack(side="right", padx=(0, 20))
+        self.compare_btn = tk.Button(
+            inner, text="Compare", command=self.compare, bg=BLUE, fg=BG,
+            activebackground="#bdd4ff", activeforeground=BG, relief="flat",
+            font=body_font(11, "bold"), padx=16, pady=8, cursor="hand2",
+        )
+        self.compare_btn.pack(side="right", padx=(10, 12))
 
         status = tk.Frame(inner, bg=SURFACE)
         status.pack(side="left", fill="x", expand=True)
@@ -1580,11 +2205,61 @@ class Launcher(tk.Tk):
                                      bg=SURFACE, anchor="w", justify="left", wraplength=560)
         self.status_label.pack(side="left", padx=(10, 0))
 
+    def _sync_footer(self):
+        """The footer buttons follow the tab: on Compare, the main button runs the
+        comparison and the secondary button returns to the Planner."""
+        if self._active_tab == "compare":
+            self.run_btn.set_label("Run comparison", self.compare_setup.run)
+            self.compare_btn.config(text="Planner", command=self.show_planner)
+        else:
+            self.run_btn.set_label("Run", self.run)
+            self.compare_btn.config(text="Compare", command=self.compare)
+
     def set_status(self, text, kind="muted"):
         color = STATUS_COLORS[kind]
         self.status_label.config(text=text, fg=color)
         self.status_dot.delete("all")
         self.status_dot.create_oval(1, 1, 9, 9, fill=color, outline="")
+
+    # ----- tabs -----
+
+    def _show_tab(self, name):
+        """Shows one page and hides the other. Both pages share the same workspace."""
+        if name == "compare":
+            self.planner_page.pack_forget()
+            self.compare_setup.pack(fill="both", expand=True, padx=24, pady=(12, 18))
+            self.title("Animal Rescue Planner · Compare runs")
+        else:
+            self.compare_setup.pack_forget()
+            self.planner_page.pack(fill="both", expand=True, padx=24, pady=(12, 18))
+            self.title("Animal Rescue Planner · Planner + Compare")
+        self._active_tab = name
+        self._sync_footer()
+
+    def show_planner(self):
+        if self._active_tab == "planner":
+            return
+        self._show_tab("planner")
+        self.set_status("Choose a scenario, then select Run or Compare.")
+
+    def compare(self):
+        """Opens the Compare tab with the current settings as the scenario."""
+        opts, error = self._scenario()
+        self.compare_setup.set_scenario(opts, self.panel.loaded_name())
+        if self._active_tab != "compare":
+            self._show_tab("compare")
+        if error:
+            self.set_status(error, "error")
+        else:
+            self.set_status("Choose what to compare, then run it. Each comparison opens in its "
+                            "own report window.")
+
+    def _run_active_tab(self, _event):
+        if self._active_tab == "compare":
+            self.compare_setup.run()
+        else:
+            self.run()
+        return "break"
 
     # ----- preview (right column) -----
 
@@ -1788,6 +2463,9 @@ class Launcher(tk.Tk):
         display = self.panel.display_settings()
         try:
             opts = run_options(**settings)
+            error = exact_run_error(opts)
+            if error:
+                raise ValueError(error)
             build_instance(opts)            # confirms the map can hold these settings
         except ValueError as err:
             self.set_status(str(err), "error")
@@ -1796,35 +2474,80 @@ class Launcher(tk.Tk):
         args = build_visualizer_args(opts, display["cell"], display["interval"],
                                      display["show_routes"])
 
-        # The visualizer runs as its own process. Its output goes to a log file,
-        # so a startup error can be shown in the status line.
-        log_path = os.path.join(HERE, "visualizer.log")
+        # The visualizer runs as its own process. Its output is discarded, so no
+        # log file is written. A failure at start-up is reported by exit code.
         try:
-            with open(log_path, "w") as log:
-                proc = subprocess.Popen(args, cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(args, cwd=HERE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
         except OSError as err:
             self.set_status(f"Could not start the visualizer: {err}", "error")
             return
-        self.after(1500, lambda: self._check_started(proc, log_path))
+        self.after(1500, lambda: self._check_started(proc))
 
-        label = run_label(opts)
+        name = self.panel.loaded_name()
+        label = (f"{name}  \u00B7  " if name else "") + run_label(opts)
         self.history.appendleft({"label": label, "settings": self.panel.all_settings()})
         self.panel.set_history(list(self.history))
-        self.set_status(f"Opened {label}.", "accent")
+        action = "Started" if opts["routing"] == EXACT else "Opened"
+        self.set_status(f"{action} {label}.", "accent")
+        self._save_history()
 
-    def _check_started(self, proc, log_path):
+    def _scenario(self):
+        """The current settings as a run, or (None, message) when they cannot be used.
+        The exact-benchmark limits are not checked here, because the comparison
+        only needs them when the benchmark switch is on."""
+        try:
+            opts = run_options(**self.panel.run_settings())
+            build_instance(opts)
+        except ValueError as err:
+            return None, str(err)
+        return opts, None
+
+    def _open_comparison(self, choice):
+        """Called by the Compare tab. Opens the comparison in its own report window,
+        as Run opens the visualizer."""
+        opts, error = self._scenario()
+        if error:
+            self.set_status(error, "error")
+            return
+        job = ComparisonJob(
+            opts=opts,
+            display=self.panel.display_settings(),
+            mode=choice["mode"],
+            methods=tuple(choice["methods"]),
+            shared=choice["shared"],
+            benchmark=bool(choice["benchmark"]),
+            seeds=int(choice["seeds"]),
+            preset_name=self.panel.loaded_name(),
+        )
+        window = ComparisonWindow(self, job)
+        self.report_windows = self._live_reports() + [window]
+        self.set_status(f"Opened comparison: {job.title}.", "accent")
+
+    def _live_reports(self):
+        """The report windows that are still open. Closed ones are dropped."""
+        alive = []
+        for window in self.report_windows:
+            try:
+                if window.winfo_exists():
+                    alive.append(window)
+            except tk.TclError:
+                pass
+        self.report_windows = alive
+        return alive
+
+    def _save_history(self):
+        try:
+            save_recent_runs(list(self.history))
+        except OSError as err:
+            self.set_status(f"Could not save the recent runs: {err}", "error")
+
+    def _check_started(self, proc):
         """Shows an error in the status line if the visualizer exited straight away."""
         code = proc.poll()
         if code is None or code == 0:
             return
-        try:
-            with open(log_path) as f:
-                lines = [line for line in f.read().splitlines() if line.strip()]
-        except OSError:
-            lines = []
-        reason = lines[-1] if lines else f"exit code {code}"
-        self.set_status(f"The visualizer stopped: {reason}. Details are in visualizer.log.",
-                        "error")
+        self.set_status(f"The visualizer stopped with exit code {code}.", "error")
 
     def _apply(self, entry):
         """Restores every setting of a recent run."""
@@ -1834,4 +2557,12 @@ class Launcher(tk.Tk):
 
 
 if __name__ == "__main__":
-    Launcher().mainloop()
+    multiprocessing.freeze_support()
+    parser = argparse.ArgumentParser(description="Launch the Animal Rescue Planner.")
+    parser.add_argument("--compare", action="store_true", help="start on the Compare runs tab")
+    args = parser.parse_args()
+    app = Launcher()
+    if args.compare:
+        print("Opening Compare runs.", flush=True)
+        app.after_idle(app.compare)
+    app.mainloop()

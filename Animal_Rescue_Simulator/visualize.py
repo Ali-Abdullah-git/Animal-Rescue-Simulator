@@ -1,23 +1,18 @@
 """
-Visualizer: a two-phase animation of one run, drawn on a Tk canvas.
+Visualizer: a three-phase animation of one run, drawn on a Tk canvas.
 
-Phase 1 (assignment) replays how the shelter assignment was made. For the CSP
-solver each decision is shown on the map: a dashed orange link to the shelter
-being tried, a solid link once the placement is kept, and no link once it is
-undone (backtrack). Pruned placements and dead ends are shown as steps of their
-own. Greedy is replayed with its placements only. Links are straight curves,
-not road routes.
+Phase 1 (assignment) replays how the shelter assignment was made. A detailed
+replay shows an orange link for a shelter being tried, a solid link for a
+placement, and removes the link on backtracking. Long CSP searches open with
+a detailed preview, then group search events and show every new best
+assignment. Greedy is replayed with its placements only.
 
-Alongside phase 1 the side panel shows a search tree (search_tree.py). Every
-dot is one placement the solver tried, columns are search depth, the orange
-branch is being explored, undone branches are grey, and the green path leads to
-the best complete assignment. The tree is rebuilt from the same trace as the
-replay, so its totals match the solver's statistics.
+Phase 2 (route search) replays the vehicle-route search. Hill climbing and
+annealing each evaluate many candidate route sets; the chart in the side panel
+plots every evaluation as it happens, with the best cost so far. Greedy routing
+has no search, so this phase is skipped for it.
 
-Map badges count the animals held by each shelter: placed so far in phase 1,
-delivered so far in phase 2. The Now card says which.
-
-Phase 2 (routing) drives the vans along their routes on the stored A* paths,
+Phase 3 (deliveries) drives the vans along their routes on the stored A* paths,
 one cell per frame. Picked-up animals ride in the van, and delivered animals
 are counted at their shelter. Each van turns to face the way it is moving.
 
@@ -30,13 +25,6 @@ Zoom (the bar above the map):
 Fit is the largest size that shows the whole map. --cell-size caps Fit only;
 zoom can go past it.
 
-Symbols (animals, houses, the base star) come from icons.py, the same module
-the launcher uses, so both windows look the same. Link styles come from
-link_pens(), which the map and the legend both use, so they always agree.
-
-This file also holds the run options: the settings of one run, the code that
-turns them into a problem, and the command line that the launcher builds.
-
 Controls (also shown under the map):
   Space          play or pause (after the end, replays)
   Left / Right   step back or forward one frame (this pauses playback)
@@ -44,28 +32,37 @@ Controls (also shown under the map):
   + / -, 0       zoom in, zoom out, fit
   F11            toggle fullscreen; Escape leaves fullscreen
 After the animation finishes, any other key closes the window.
+
+This file also holds the run options: the settings of one run, the code that
+turns them into a problem, and the command line that the launcher builds.
 """
 
 import argparse
 import math
+import queue
 import random
 import re
 import sys
+import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import messagebox
 
 from interfaces import (ROAD, WALL, BASE, SHELTER, OVERFLOW, ROUGH_ROAD,
                         ROUGH_COST, PICKUP, DROP, RETURN, Config, Solution)
-from distance import build_distance_matrix, build_path_matrix
+from distance import a_star, build_distance_matrix, build_path_matrix
+from experiments import EXACT, EXACT_MAP_SIZE, ExactSearchStopped, solve_exact
 from instance import generate_instance
 from search import ROUTING_METHODS, optimize_routes_with_stats
-from csp import (CspSolver, greedy_assignment, TRACE_TRY, TRACE_ASSIGN,
+from csp import (CspSolver, greedy_assignment, assignment_cost, TRACE_TRY, TRACE_ASSIGN,
                  TRACE_PRUNE, TRACE_WIPEOUT, TRACE_REJECT, TRACE_UNDO,
                  TRACE_SOLUTION)
 from icons import (SPECIES_COLORS, ICON_OUTLINE, BASE_FILL, SHELTER_FILL,
                    OVERFLOW_FILL, draw_paw, draw_house, draw_star)
 from search_tree import SearchTree, TreeCanvas
+from route_trace import (CHART_COLORS, ROUTE_MAX_FRAMES, MoveTable, RouteChart,
+                         route_frames, route_legend)
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +132,7 @@ CELL_EDGES = {ROAD: ROAD_EDGE, ROUGH_ROAD: ROUGH_EDGE, WALL: WALL_EDGE,
 VEHICLE_COLORS = ["#e8473f", "#2f80ed", "#18a57a", "#8e5cf0", "#f2a50c", "#0fb5c4"]
 LINK_COLOR = "#1b2735"          # kept assignment link
 LINK_HALO = "#f4faf0"           # light outline under links, so they show on roads and walls
-TRY_COLOR = ACCENT              # the placement being tried
+TRY_COLOR = ACCENT              # the placement being tested
 CHIP_EMPTY = "#2a3442"          # count badge for a shelter holding nothing
 CHIP_EMPTY_TEXT = "#90a1b5"
 CHIP_FULL_TEXT = "#06241a"      # badge text when the shelter holds animals
@@ -224,6 +221,12 @@ ROUTING_TITLES = {
     "anneal": "Simulated annealing",
     "greedy": "Greedy routes, no search",
 }
+SEARCH_NOTES = {
+    "hill": ("Hill climbing keeps a candidate only when it lowers the route cost. "
+             "Each restart starts from a perturbed copy of the routes."),
+    "anneal": ("Simulated annealing also accepts some worse candidates early on, "
+               "less often as the temperature falls."),
+}
 
 # Zoom. Each step multiplies the cell size by ZOOM_STEP. Zoom never goes above
 # the larger of MAX_CELL_PX and ZOOM_FIT_MULT times the Fit size.
@@ -239,8 +242,11 @@ FIT_KEYS = ("0", "KP_0")
 NOW_NOTE_PX = 84                # note under "Now": room for four lines
 TREE_NOTE_PX = 104              # note above the search tree: room for five lines
 
-ASSIGN_MAX_FRAMES = 150         # longest phase 1 in frames; longer traces are sampled evenly
-ASSIGN_HOLD_FRAMES = 6          # frames that keep the final assignment on screen
+ASSIGN_MAX_FRAMES = 150         # target limit for ordinary replay frames
+ASSIGN_PREVIEW_EVENTS = 32      # individual events at the start of a long CSP replay
+ASSIGN_SUMMARY_FRAMES = 12      # sampled progress between complete assignments
+ASSIGN_SOLUTION_MS = 1000       # minimum time to read an improved assignment
+ASSIGN_FINAL_MS = 1500          # minimum time on final shelters before routing
 
 
 # ---------------------------------------------------------------------------
@@ -305,8 +311,7 @@ def anchored_scroll(origin, cell, cells_under, anchor, canvas_size, content_size
 
 # ---------------------------------------------------------------------------
 # Fonts: Bahnschrift for display text, Segoe UI for body text. Both fall back
-# to Helvetica where they are missing. These need a Tk window to exist, so they
-# are only called once the window has been created.
+# to Helvetica where they are missing. Headless callers also receive the fallback.
 # ---------------------------------------------------------------------------
 
 _FAMILIES = None
@@ -317,8 +322,8 @@ def _family(preferred, fallback="Helvetica"):
     if _FAMILIES is None:
         try:
             _FAMILIES = set(tkfont.families())
-        except tk.TclError:
-            _FAMILIES = set()
+        except (tk.TclError, RuntimeError):
+            return fallback
     return preferred if preferred in _FAMILIES else fallback
 
 
@@ -383,6 +388,22 @@ def _event_node(problem, event, assignment):
     return problem.map_instance.base_node
 
 
+def replay_paths(problem, solutions):
+    """Build only the directed paths that the saved plans actually travel."""
+    paths = {}
+    base = problem.map_instance.base_node
+    for solution in solutions:
+        for route in solution.routes:
+            start = base
+            for event in route:
+                end = _event_node(problem, event, solution.assignment)
+                from_start = paths.setdefault(start, {})
+                if end not in from_start:
+                    _, from_start[end] = a_star(problem.map_instance, start, end)
+                start = end
+    return paths
+
+
 def _timeline(problem, route, assignment, paths):
     """One frame per cell a vehicle occupies. Each frame is
     (cell, onboard animal ids, delivered animal ids, distance so far).
@@ -421,72 +442,112 @@ def _compress(timeline):
     return cells
 
 
-def _assignment_frames(problem, trace, final_assignment, max_frames):
-    """Replays an assignment trace (see csp.py) and returns one state per kept step.
-    Each state is a dict with:
-        committed  {animal_id: shelter_id} placed at that moment
-        tentative  (animal_id, shelter_id) being tried, or None
-        tries      number of TRACE_TRY records so far
-        undone     number of TRACE_UNDO records so far
-        best       (overflow, distance) of the best complete assignment so far, or None
-        note       text describing the step
-        pos        number of trace records replayed so far (for the search tree)
-    Long traces are sampled evenly. The last state is always the returned
-    final assignment, because the search itself ends with every placement undone."""
-    n = len(trace)
-    max_frames = max(2, max_frames)
-    if n <= max_frames:
-        keep = set(range(n))
-    else:
-        keep = {round(i * (n - 1) / (max_frames - 1)) for i in range(max_frames)}
+def _detailed_preview_events(max_frames):
+    return min(ASSIGN_PREVIEW_EVENTS, max(1, max_frames - 1))
 
+
+def _assignment_frame_positions(trace, max_frames):
+    """Select 1-based event positions and the end of detailed map playback."""
+    total = len(trace)
+    max_frames = max(2, max_frames)
+    if total <= max_frames:
+        return set(range(1, total + 1)), total
+    if not any(kind == TRACE_TRY for kind, *_ in trace):
+        positions = {1 + round(i * (total - 1) / (max_frames - 1))
+                     for i in range(max_frames)}
+        return positions, total
+
+    preview_end = _detailed_preview_events(max_frames)
+    positions = set(range(1, preview_end + 1))
+    positions.update(pos for pos, event in enumerate(trace, 1)
+                     if event[0] == TRACE_SOLUTION)
+    samples = min(ASSIGN_SUMMARY_FRAMES, max(1, max_frames - len(positions)))
+    positions.update(preview_end + round(i * (total - preview_end) / samples)
+                     for i in range(1, samples + 1))
+    return positions, preview_end
+
+
+def _assignment_frames(problem, trace, final_assignment, max_frames, final_cost=None):
+    """Replay every event for the search state, then save only the display frames.
+
+    Detailed frames show the active branch. Summary frames show the saved best
+    assignment so backtracking between snapshots cannot flicker on the map.
+    Each frame identifies its position in the original trace.
+    """
+    keep, detailed_end = _assignment_frame_positions(trace, max_frames)
     committed = {}
+    best_assignment = {}
     tentative = None
     tries = 0
     undone = 0
+    pruned = 0
     best = None
+    solutions = 0
     states = []
 
-    for index, (kind, aid, sid, cost) in enumerate(trace):
+    for pos, (kind, aid, sid, cost) in enumerate(trace, 1):
         if kind == TRACE_TRY:
             tentative = (aid, sid)
             tries += 1
-            note = f"Trying {_describe(problem, aid, sid)}"
         elif kind == TRACE_ASSIGN:
             committed[aid] = sid
             tentative = None
-            note = f"Placed {_describe(problem, aid, sid)}"
-        elif kind == TRACE_PRUNE:
+        elif kind in (TRACE_PRUNE, TRACE_REJECT, TRACE_WIPEOUT):
             tentative = None
-            note = (f"Pruned {_describe(problem, aid, sid)}: "
-                    f"cannot beat the best assignment so far")
-        elif kind == TRACE_REJECT:
-            tentative = None
-            note = f"Refused {_describe(problem, aid, sid)}"
-        elif kind == TRACE_WIPEOUT:
-            tentative = None
-            note = (f"Dead end after {_describe(problem, aid, sid)}: "
-                    f"another animal has no shelter left")
+            pruned += kind == TRACE_PRUNE
         elif kind == TRACE_UNDO:
             committed.pop(aid, None)
             tentative = None
             undone += 1
-            note = f"Backtrack: removed {_describe(problem, aid, sid)}"
         elif kind == TRACE_SOLUTION:
             best = cost
-            note = f"Complete assignment: overflow {cost[0]}, distance {cost[1]:.1f}"
+            best_assignment = dict(committed)
+            solutions += 1
+
+        if pos not in keep:
+            continue
+
+        summarized = pos > detailed_end
+        previous = states[-1]["pos"] if states else 0
+        if kind == TRACE_SOLUTION:
+            mode = "solution"
+            note = ("All animals have a shelter." if solutions == 1
+                    else "This complete assignment improves the best cost.")
+        elif summarized:
+            mode = "summary"
+            note = ("The map shows the best complete assignment so far." if best is not None
+                    else "The search is still finding its first complete assignment.")
         else:
-            note = ""
+            mode = "event"
+            note = _assignment_event_note(problem, kind, aid, sid)
+        states.append({"committed": dict(best_assignment if summarized else committed),
+                       "tentative": None if summarized else tentative,
+                       "tries": tries, "undone": undone, "pruned": pruned,
+                       "best": best, "solutions": solutions,
+                       "mode": mode, "note": note, "pos": pos,
+                       "span": pos - previous})
 
-        if index in keep:
-            states.append({"committed": dict(committed), "tentative": tentative,
-                           "tries": tries, "undone": undone, "best": best,
-                           "note": note, "pos": index + 1})
-
+    # After backtracking, replay the solver's returned assignment on its own frame.
     states.append({"committed": dict(final_assignment), "tentative": None,
-                   "tries": tries, "undone": undone, "best": best,
-                   "note": "Final assignment", "pos": n})
+                   "tries": tries, "undone": undone, "pruned": pruned, "solutions": solutions,
+                   "best": best if final_cost is None else final_cost, "mode": "final",
+                   "note": "Assignment complete. The map shows the selected shelters.",
+                   "pos": len(trace), "span": 0})
     return states
+
+
+def _assignment_event_note(problem, kind, animal_id, shelter_id):
+    if kind not in (TRACE_TRY, TRACE_ASSIGN, TRACE_PRUNE, TRACE_REJECT, TRACE_WIPEOUT, TRACE_UNDO):
+        return ""
+    placement = _describe(problem, animal_id, shelter_id)
+    return {
+        TRACE_TRY: f"Trying {placement}",
+        TRACE_ASSIGN: f"Placed {placement}",
+        TRACE_PRUNE: f"Pruned {placement}. This branch cannot beat the best cost so far.",
+        TRACE_REJECT: f"Refused {placement}",
+        TRACE_WIPEOUT: f"Dead end after {placement}. Another animal has no shelter left.",
+        TRACE_UNDO: f"Backtracked and removed {placement}",
+    }[kind]
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +687,12 @@ SPECIES = ("dog", "cat", "bird")
 MAX_VEHICLES = 10               # keeps the map readable; the solvers have no such limit
 MAX_SEVERITY = 5
 GENERATED_SEVERITY = (1, 3)     # the range instance.py draws severities from
+PLAN_METHODS = (*ROUTING_METHODS, EXACT)
+EXACT_DEMO_MAX_ANIMALS = 4
+EXACT_DEMO_MAX_VANS = 3
+EXACT_DEMO_SECONDS = 8
+EXACT_DEMO_SCOPE = (f"a {EXACT_MAP_SIZE} x {EXACT_MAP_SIZE} map, "
+                    f"up to {EXACT_DEMO_MAX_ANIMALS} animals and {EXACT_DEMO_MAX_VANS} vans")
 
 # Every setting of one run. Names match the launcher panel and the command line.
 DEFAULT_RUN = {
@@ -683,7 +750,11 @@ def validate_run_options(opts):
 
     need(opts["map_size"] in (5, 25, 30), "Map must be 5 x 5, 25 x 25 or 30 x 30.")
     need(opts["assignment"] in ("csp", "greedy"), "Assignment must be CSP solver or greedy.")
-    need(opts["routing"] in ROUTING_METHODS, "Routing must be hill, anneal or greedy.")
+    need(opts["routing"] in PLAN_METHODS, "Plan method must be greedy, hill, anneal or exact.")
+    if opts["routing"] == EXACT:
+        need(all(math.isfinite(opts[key]) for key in
+                 ("w_dist", "w_sev", "w_over", "pickup_time", "drop_time")),
+             "Exact needs finite cost weights and service times.")
     need(1 <= opts["vehicles"] <= MAX_VEHICLES, f"Vans must be between 1 and {MAX_VEHICLES}.")
     van_capacity_list(opts["van_capacities"], opts["vehicles"])     # raises on bad input
     need(opts["animals"] >= 1, "Animals must be at least 1.")
@@ -759,10 +830,48 @@ def build_instance(opts):
     return problem
 
 
+def exact_run_error(opts):
+    if opts["routing"] == EXACT and (
+        opts["map_size"] != EXACT_MAP_SIZE or opts["animals"] > EXACT_DEMO_MAX_ANIMALS
+        or opts["vehicles"] > EXACT_DEMO_MAX_VANS
+    ):
+        return f"Exact needs {EXACT_DEMO_SCOPE}."
+    return None
+
+
 def build_run(opts):
     """Returns (problem, distance matrix) for a run."""
+    error = exact_run_error(opts)
+    if error:
+        raise ValueError(error)
     problem = build_instance(opts)
     return problem, build_distance_matrix(problem)
+
+
+def run_assignment(problem, dist, method, trace):
+    if method == "csp":
+        solver = CspSolver()
+        assignment = solver.solve(problem, dist, trace=trace)
+        label, stats = "CSP solver assignment", dict(solver.stats)
+    else:
+        started = time.perf_counter()
+        assignment = greedy_assignment(problem, dist, trace=trace)
+        label, stats = "Greedy assignment", {"runtime": time.perf_counter() - started}
+    if assignment is None:
+        raise ValueError("No feasible shelter assignment exists for this instance.")
+    return assignment, label, stats
+
+
+def run_routing(problem, dist, assignment, opts, progress=None):
+    """Returns (Solution, stats). stats includes "trace", the routing search record.
+    progress(done, total, best) is passed to the search, if given."""
+    seed = opts["search_seed"] if opts["search_seed"] is not None else opts["seed"]
+    routes, stats = optimize_routes_with_stats(
+        problem, assignment, dist, method=opts["routing"], seed=seed,
+        iterations=opts["iterations"], progress=progress,
+    )
+    stats.update(method=opts["routing"], seed=seed)
+    return Solution(assignment, routes), stats
 
 
 def _csv(value):
@@ -957,9 +1066,10 @@ class _ScrollPanel(tk.Frame):
         self.canvas.bind("<Configure>", self._sync)
         self.inner.bind("<Configure>", self._sync)
 
-        self.bind_all("<MouseWheel>", self._on_wheel, add="+")
-        self.bind_all("<Button-4>", self._on_wheel, add="+")
-        self.bind_all("<Button-5>", self._on_wheel, add="+")
+        window = self.winfo_toplevel()
+        window.bind("<MouseWheel>", self._on_wheel, add="+")
+        window.bind("<Button-4>", self._on_wheel, add="+")
+        window.bind("<Button-5>", self._on_wheel, add="+")
 
     def _scroll_to(self, first):
         self.canvas.yview_moveto(first)
@@ -1060,40 +1170,64 @@ class _DarkSlider(tk.Canvas):
 class _Window:
     """The Tk window for one run.
 
-    The board is redrawn whenever its size or its zoom changes. Each frame moves
-    the items that changed and updates the side panel. The current frame is kept
-    in self.index, so a resize or a zoom step redraws the same frame.
+    The run plays in three phases: assignment, route search and deliveries. The
+    board is redrawn whenever its size or its zoom changes. Each frame moves the
+    items that changed and updates the side panel. The current frame is kept in
+    self.index, so a resize or a zoom step redraws the same frame.
 
     The board is a scrollable canvas. The map is drawn at absolute positions
     (ox, oy and the cell size), and the canvas scrolls over them. When the map
     fits, the scroll area is exactly the board and nothing scrolls."""
 
-    def __init__(self, viz, problem, solution, dist, trace, label,
-                 assign_stats, routing_stats):
+    def __init__(self, viz, problem, solution, dist, trace, label, assign_stats, routing_stats,
+                 *, parent=None, paths=None, show_assignment=False):
         self.viz = viz
+        self.parent = parent
         self.problem = problem
         self.solution = solution
         self.label = label
         self.assign_stats = assign_stats or {}
         self.routing_stats = routing_stats or {}
+        self.exact = self.routing_stats.get("method") == EXACT
+        self.route_method = self.routing_stats.get("method")
+        self.final_assignment_only = (self.exact or show_assignment) and not trace
+        self.assignment_metrics = (("Overflow animals", "Assignment distance") if self.final_assignment_only
+                                   else ("Best overflow", "Best distance"))
         grid = problem.map_instance.grid
         self.rows = len(grid)
         self.cols = len(grid[0])
         self.needing = [a for a in problem.animals if a.needs_shelter]
 
-        paths = viz._path_matrix(problem)
+        if paths is None:
+            paths = viz._path_matrix(problem)
         self.states = []
-        if trace:
-            self.states = _assignment_frames(problem, trace, solution.assignment,
-                                             viz.assign_max_frames)
-        self.n_assign = len(self.states) + ASSIGN_HOLD_FRAMES if self.states else 0
+        if trace or self.final_assignment_only:
+            self.states = _assignment_frames(
+                problem, trace or [], solution.assignment, viz.assign_max_frames,
+                final_cost=assignment_cost(problem, solution.assignment, dist),
+            )
+        self.n_assign = len(self.states)
         self.has_trace = bool(trace)
-        self.tree = SearchTree(trace or [])
+        compact_after = None
+        if any(frame["mode"] == "summary" for frame in self.states):
+            compact_after = _detailed_preview_events(viz.assign_max_frames)
+        self.tree = SearchTree(trace or [], compact_after=compact_after)
         self.tree_view = None
+
+        # Routing search: one record per cost evaluation (search.py)
+        self.route_trace = list(self.routing_stats.get("trace") or [])
+        self.route_total = len(self.route_trace)
+        self.search_frames = route_frames(self.route_total, viz.route_max_frames)
+        self.n_search = len(self.search_frames)
+        self._search_chart = None
+        self._move_table = None
+        self._search_kv = {}
+        self._s_now = {}
+
         self.timelines = [_timeline(problem, r, solution.assignment, paths)
                           for r in solution.routes]
         self.n_route = max((len(t) for t in self.timelines), default=0)
-        self.n_frames = self.n_assign + self.n_route
+        self.n_frames = self.n_assign + self.n_search + self.n_route
         viz.frame_count = self.n_frames
 
         # Route cells per vehicle, and which vehicles use each road segment
@@ -1157,7 +1291,7 @@ class _Window:
     # ----- window structure -----
 
     def _build(self):
-        root = tk.Tk()
+        root = tk.Tk() if self.parent is None else tk.Toplevel(self.parent)
         self.root = root
         root.title(f"Animal Rescue Planner - {self.rows} x {self.cols} map")
         root.configure(bg=BG)
@@ -1167,7 +1301,7 @@ class _Window:
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
 
-        self.delay_var = tk.IntVar(value=self.delay_ms)
+        self.delay_var = tk.IntVar(master=root, value=self.delay_ms)
         self.delay_var.trace_add("write", self._on_delay_var)
 
         self._build_header(root)
@@ -1181,6 +1315,13 @@ class _Window:
         self._apply_start_mode()
         self._render_state_labels()
         self._tick_id = root.after(50, self._tick)
+
+    def _search_pill_text(self):
+        if self.route_trace:
+            return "2   Route search"
+        if self.route_method == "greedy":
+            return "2   Greedy routes"
+        return "2   Routes"
 
     def _build_header(self, parent):
         head = tk.Frame(parent, bg=BG)
@@ -1202,10 +1343,13 @@ class _Window:
         self.state_label = tk.Label(right, text="", font=body_font(10, "bold"),
                                     fg=MUTED, bg=BG)
         self.state_label.pack(side="left", padx=(0, 18))
-        self.pill_assign = tk.Label(right, text="1   Assignment",
+        self.pill_assign = tk.Label(right, text="1   Exact plan" if self.exact else "1   Assignment",
                                     font=body_font(10, "bold"), padx=14, pady=6)
         self.pill_assign.pack(side="left")
-        self.pill_route = tk.Label(right, text="2   Routing",
+        self.pill_search = tk.Label(right, text=self._search_pill_text(),
+                                    font=body_font(10, "bold"), padx=14, pady=6)
+        self.pill_search.pack(side="left", padx=(6, 0))
+        self.pill_route = tk.Label(right, text="3   Deliveries",
                                    font=body_font(10, "bold"), padx=14, pady=6)
         self.pill_route.pack(side="left", padx=(6, 0))
 
@@ -1280,9 +1424,9 @@ class _Window:
         """Wheel events are read on the whole window and passed on only when the
         pointer is over the board, so they work on Windows, where the wheel goes to
         the focused window, and on Linux."""
-        self.root.bind_all("<MouseWheel>", self._on_wheel_anywhere, add="+")
-        self.root.bind_all("<Button-4>", self._on_wheel_anywhere, add="+")
-        self.root.bind_all("<Button-5>", self._on_wheel_anywhere, add="+")
+        self.root.bind("<MouseWheel>", self._on_wheel_anywhere, add="+")
+        self.root.bind("<Button-4>", self._on_wheel_anywhere, add="+")
+        self.root.bind("<Button-5>", self._on_wheel_anywhere, add="+")
         cv = self.board
         cv.bind("<ButtonPress-1>", lambda e: cv.scan_mark(e.x, e.y))
         cv.bind("<B1-Motion>", lambda e: cv.scan_dragto(e.x, e.y, gain=1))
@@ -1346,7 +1490,9 @@ class _Window:
 
         self._build_totals(inner)
         self._build_now(inner)
-        self._build_tree(inner)
+        if not self.exact:
+            self._build_tree(inner)
+            self._build_search(inner)
         self._build_solver(inner)
         self._build_shelters(inner)
 
@@ -1357,17 +1503,18 @@ class _Window:
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
         f = self.final
-        items = (("Distance", f"{f.distance:.1f}"),
+        total_label = "Optimal total cost" if self.exact else "Total cost"
+        items = (("Vehicle distance", f"{f.distance:.1f}"),
                  ("Severity delay", f"{f.severity_delay:.1f}"),
                  ("Overflow", f"{f.overflow_count}"),
-                 ("Total cost", f"{f.total:.1f}"))
+                 (total_label, f"{f.total:.1f}"))
         for i, (caption, value) in enumerate(items):
             chip = tk.Frame(grid, bg=PANEL_HI)
             chip.grid(row=i // 2, column=i % 2, sticky="nsew",
                       padx=(0 if i % 2 == 0 else 6, 0),
                       pady=(0 if i < 2 else 6, 0))
             tk.Label(chip, text=value, font=display_font(16),
-                     fg=ACCENT if caption == "Total cost" else TEXT,
+                     fg=ACCENT if caption == total_label else TEXT,
                      bg=PANEL_HI).pack(anchor="w", padx=12, pady=(10, 0))
             tk.Label(chip, text=caption, font=body_font(9), fg=MUTED,
                      bg=PANEL_HI).pack(anchor="w", padx=12, pady=(0, 10))
@@ -1378,15 +1525,23 @@ class _Window:
                                  bg=PANEL, anchor="w")
         self.now_step.pack(fill="x")
 
-        # The two blocks share one grid cell, so the cell is as tall as the taller
-        # of them and switching phase never changes the card's height.
+        # The blocks share one grid cell, so the cell is as tall as the tallest of
+        # them and switching phase never changes the card's height.
         stack = tk.Frame(now, bg=PANEL)
         stack.pack(fill="x", pady=(8, 0))
         stack.columnconfigure(0, weight=1)
+
         self.now_assign = tk.Frame(stack, bg=PANEL)
         self.now_assign.grid(row=0, column=0, sticky="nsew")
-        self._a = self._kv_rows(self.now_assign, ["Placed", "Tries", "Undone",
-                                                  "Best overflow", "Best distance"])
+        rows = ("Shown on map",) if self.final_assignment_only else (
+            "Shown on map", "Trace events", "Tries", "Undone")
+        self._a = self._kv_rows(self.now_assign, rows + self.assignment_metrics)
+
+        self.now_search = tk.Frame(stack, bg=PANEL)
+        self.now_search.grid(row=0, column=0, sticky="nsew")
+        self._s_now = self._kv_rows(self.now_search,
+                                    ("Evaluations", "Best cost", "Restarts begun"))
+
         self.now_route = tk.Frame(stack, bg=PANEL)
         self.now_route.grid(row=0, column=0, sticky="nsew")
         self._build_now_route(self.now_route)
@@ -1426,8 +1581,8 @@ class _Window:
             self._van_rows.append((aboard, dist))
 
     def _build_tree(self, inner):
-        card = self._card(inner, "Search tree")
         tree = self.tree
+        card = self._card(inner, "Search tree")
         if not self.has_trace:
             note = "No assignment trace was supplied, so there is no search to draw."
         elif tree.tries == 0:
@@ -1436,15 +1591,23 @@ class _Window:
         else:
             note = ("Each dot is one placement the solver tried. Columns are search depth. "
                     "The orange branch is being explored, grey branches were undone, and "
-                    "the green path leads to the best complete assignment.")
+                    "the green path leads to the best complete assignment shown.")
+        if tree.sampled:
+            note = ("Selected branches show the opening steps, examples of pruning, "
+                    "and the paths to improved assignments. Green links trace the latest best.")
         if tree.truncated:
-            note += (f" Showing the first {tree.cut_pos:,} of {tree.total_records:,} "
-                     f"records, to keep the canvas responsive.")
+            note += f" The tree reached its display limit at event {tree.cut_pos:,}."
 
         box = FixedBox(card, TREE_NOTE_PX, PANEL)
         box.pack(fill="x", pady=(0, 10))
         tk.Label(box, text=note, font=body_font(9), fg=MUTED, bg=PANEL, anchor="nw",
                  justify="left", wraplength=SIDE_PX - 90).pack(anchor="nw", fill="x")
+        self._tree_totals = None
+        if tree.sampled:
+            self._tree_totals = tk.Label(box, text="", font=body_font(9, "bold"), fg=TEXT,
+                                         bg=PANEL, anchor="nw", justify="left",
+                                         wraplength=SIDE_PX - 90)
+            self._tree_totals.pack(fill="x", pady=(5, 0))
 
         # A one-pixel frame around the tree keeps its edge crisp against the panel
         frame = tk.Frame(card, bg=BORDER)
@@ -1503,8 +1666,81 @@ class _Window:
         for key, value in values.items():
             self._tree_kv[key].config(text=f"{value:,}")
 
+    def _show_tree_at(self, pos, frame=None):
+        if self.tree_view is None:
+            return
+        self._set_tree_counts(self.tree_view.show(pos))
+        if self._tree_totals is not None and frame is not None:
+            text = (f"All branches\n{frame['tries']:,} tries  \u00b7  {frame['pruned']:,} pruned  \u00b7  "
+                    f"{frame['solutions']:,} best solutions")
+            if text != self._tree_totals.cget("text"):
+                self._tree_totals.config(text=text)
+
+    def _build_search(self, inner):
+        """The route-search card: a chart of every evaluation, the move table and totals."""
+        card = self._card(inner, "Route search")
+        if not self.route_trace:
+            if self.route_method == "greedy":
+                text = "Greedy routing makes no search, so there is no graph to draw."
+            else:
+                text = "No routing search was recorded for this run."
+            tk.Label(card, text=text, font=body_font(9), fg=MUTED, bg=PANEL, anchor="w",
+                     justify="left", wraplength=SIDE_PX - 90).pack(fill="x")
+            return
+
+        caption = ("Each point is one cost evaluation, in the order the search made them. "
+                   "Blue: starts. Green: lower cost. Amber: worse but accepted. Grey: rejected. "
+                   "Dashed lines mark restarts; the orange line is the best cost so far.")
+        tk.Label(card, text=caption, font=body_font(9), fg=MUTED, bg=PANEL, anchor="w",
+                 justify="left", wraplength=SIDE_PX - 90).pack(fill="x", pady=(0, 8))
+        self._search_chart = RouteChart(card, self.route_trace, height=220,
+                                        colors=CHART_COLORS, font=body_font(8))
+        self._search_chart.pack(fill="x")
+
+        legend = tk.Frame(card, bg=PANEL)
+        legend.pack(fill="x", pady=(8, 6))
+        for i, (name, color) in enumerate(route_legend()):
+            item = tk.Frame(legend, bg=PANEL)
+            item.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 10), pady=1)
+            swatch = tk.Frame(item, bg=color, width=9, height=9)
+            swatch.pack(side="left")
+            swatch.pack_propagate(False)
+            tk.Label(item, text=name, font=body_font(8), fg=MUTED, bg=PANEL).pack(
+                side="left", padx=(5, 0))
+
+        self._move_table = MoveTable(card, bg=PANEL, fg=TEXT, muted=MUTED,
+                                     font_head=body_font(8, "bold"),
+                                     font_body=body_font(9))
+        self._move_table.pack(fill="x", pady=(8, 6))
+        self._search_kv = self._kv_rows(card, ["Evaluations", "Best cost", "Restarts begun",
+                                               "Improved", "Worse accepted", "Rejected"])
+        self._apply_search(0)
+
+    def _apply_search(self, upto):
+        """Shows the search up to `upto` evaluations. Returns the running totals."""
+        if self._search_chart is None:
+            return None
+        summary = self._search_chart.show(upto)
+        best = summary["best"]
+        values = {
+            "Evaluations": f"{summary['evaluations']:,} of {self.route_total:,}",
+            "Best cost": "-" if best is None else f"{best:,.1f}",
+            "Restarts begun": f"{summary['restarts']:,}",
+            "Improved": f"{summary['improved']:,}",
+            "Worse accepted": f"{summary['worse']:,}",
+            "Rejected": f"{summary['rejected']:,}",
+        }
+        for key, text in values.items():
+            self._search_kv[key].config(text=text)
+        self._move_table.show(summary["moves"])
+        return summary
+
     def _build_solver(self, inner):
         solver = self._card(inner, "Solver statistics")
+        if self.exact:
+            self._stat_block(solver, "Exact benchmark", "Joint shelter assignment and vehicle routes",
+                             [("Search completed in", _fmt_time(self.routing_stats.get("runtime")))])
+            return
         cols = tk.Frame(solver, bg=PANEL)
         cols.pack(fill="x")
         cols.columnconfigure(0, weight=1)
@@ -1753,7 +1989,7 @@ class _Window:
                                     fill=CELL_FACES[code], outline=edge)
 
         # Full vehicle routes: a dark casing under a coloured line, so each route
-        # stands out where it crosses others. Shown only in phase 2.
+        # stands out where it crosses others. Shown only in the delivery phase.
         self.route_items = []
         if self.viz.show_paths:
             rw = max(2, round(cell * ROUTE_WIDTH_FRACTION))
@@ -1820,7 +2056,7 @@ class _Window:
         bcx, bcy = self._center(self.problem.map_instance.base_node)
         draw_star(cv, bcx, bcy, BASE_FIT * cell, BASE_FILL)
 
-        # Animals (hidden once picked up in phase 2). Same paw as the launcher.
+        # Animals (hidden once picked up in the delivery phase). Same paw as the launcher.
         paw_s = PAW_FIT * cell
         self.animal_tags = {}
         for a in self.needing:
@@ -1829,7 +2065,7 @@ class _Window:
             draw_paw(cv, cx, cy, paw_s, SPECIES_COLORS.get(a.species, MUTED), tag)
             self.animal_tags[a.id] = tag
 
-        # Vans, created at the base and hidden until phase 2
+        # Vans, created at the base and hidden until they are needed
         van_s = VAN_FIT * cell
         self.vans = [
             _Van(cv, f"van{k}", VEHICLE_COLORS[k % len(VEHICLE_COLORS)], bcx, bcy, van_s)
@@ -1968,11 +2204,13 @@ class _Window:
         if phase == self._phase_shown:
             return
         self._phase_shown = phase
-        for pill, active in ((self.pill_assign, phase == 0), (self.pill_route, phase == 1)):
+        pills = ((self.pill_assign, 0), (self.pill_search, 1), (self.pill_route, 2))
+        for pill, index in pills:
+            active = index == phase
             pill.config(bg=ACCENT if active else PANEL_HI,
                         fg=ACCENT_INK if active else MUTED)
-        # Raising a block shows it; both blocks already occupy the same space
-        (self.now_assign if phase == 0 else self.now_route).tkraise()
+        # Raising a block shows it; all blocks already occupy the same space
+        (self.now_assign, self.now_search, self.now_route)[phase].tkraise()
 
     def _render_state_labels(self):
         if self.finished:
@@ -1990,19 +2228,23 @@ class _Window:
     def _render(self, index):
         self.index = index
         self.finished = index >= self.n_frames - 1
+        search_end = self.n_assign + self.n_search
         if index < self.n_assign:
-            self._render_assignment(min(index, len(self.states) - 1))
+            self._render_assignment(index)
             self._set_phase(0)
-        else:
-            self._render_routing(index - self.n_assign)
+        elif index < search_end:
+            self._render_search(index - self.n_assign)
             self._set_phase(1)
+        else:
+            self._render_routing(index - search_end)
+            self._set_phase(2)
         self._progress_frac = (index + 1) / self.n_frames
         self._draw_progress()
         self._render_state_labels()
 
     def _render_assignment(self, index):
         st = self.states[index]
-        self._set_tree_counts(self.tree_view.show(st["pos"]))
+        self._show_tree_at(st["pos"], st)
         problem = self.problem
         cv = self.board
         self._show_routing_items(False)
@@ -2031,22 +2273,82 @@ class _Window:
 
         self._set_counts(counts)
 
-        self.now_step.config(text=f"Assignment step {index + 1} of {len(self.states)}")
-        self._a["Placed"].config(text=f"{len(st['committed'])} of {len(self.needing)}")
-        self._a["Tries"].config(text=str(st["tries"]))
-        self._a["Undone"].config(text=str(st["undone"]))
-        if st["best"] is not None:
-            self._a["Best overflow"].config(text=str(st["best"][0]))
-            self._a["Best distance"].config(text=f"{st['best'][1]:.1f}")
-
+        mode = st["mode"]
         note = st["note"]
-        if index == len(self.states) - 1:
-            note = (note + "\n" if note else "") + "Assignment complete. Routing starts next."
+        if mode == "final":
+            title = "Optimal rescue plan" if self.exact else "Final shelter assignment"
+            if self.exact:
+                note = "The complete search found the lowest weighted rescue cost."
+            if self.n_search:
+                note += " Route search starts next."
+            elif self.n_route:
+                note += " Deliveries start next."
+        elif mode == "solution":
+            title = ("First complete assignment" if st["solutions"] == 1
+                     else f"Improved assignment #{st['solutions']:,}")
+        elif mode == "summary":
+            title = "Search summary"
+        else:
+            title = "Assignment replay"
+        if st["span"] > 1:
+            first = st["pos"] - st["span"] + 1
+            note = f"Events {first:,} to {st['pos']:,} grouped.\n{note}"
+
+        self.now_step.config(text=title)
+        self._a["Shown on map"].config(text=f"{len(st['committed'])} of {len(self.needing)}")
+        if not self.final_assignment_only:
+            self._a["Trace events"].config(text=f"{st['pos']:,} of {self.tree.total_records:,}")
+            self._a["Tries"].config(text=f"{st['tries']:,}")
+            self._a["Undone"].config(text=f"{st['undone']:,}")
+        best = st["best"]
+        overflow_label, distance_label = self.assignment_metrics
+        self._a[overflow_label].config(text="-" if best is None else f"{best[0]:,}")
+        self._a[distance_label].config(text="-" if best is None else f"{best[1]:,.1f}")
         self.now_note.config(text=note)
+
+    def _render_search(self, index):
+        """Route search: the assignment stays on the map, the vans wait at the base,
+        and the chart fills in one batch of evaluations per frame."""
+        summary = self._apply_search(self.search_frames[index])
+        self._show_search_board()
+        finished = index >= self.n_search - 1
+        self.now_step.config(text="Route search")
+        self._s_now["Evaluations"].config(
+            text=f"{summary['evaluations']:,} of {self.route_total:,}")
+        best = summary["best"]
+        self._s_now["Best cost"].config(text="-" if best is None else f"{best:,.1f}")
+        self._s_now["Restarts begun"].config(text=f"{summary['restarts']:,}")
+        if finished:
+            note = "Search finished. The best routes found are used for the deliveries."
+        else:
+            note = SEARCH_NOTES.get(self.route_method, "")
+        self.now_note.config(text=note)
+
+    def _show_search_board(self):
+        """Search phase: animals waiting, assignment links shown, vans parked at the base."""
+        cv = self.board
+        self._show_routing_items(False)
+        bcx, bcy = self._center(self.problem.map_instance.base_node)
+        for van in self.vans:
+            van.place(bcx, bcy)
+            cv.itemconfigure(van.tag, state="normal")
+        for tag in self.animal_tags.values():
+            cv.itemconfigure(tag, state="normal")
+        for aid in self.link_items:
+            sid = self.solution.assignment[aid]
+            self._set_link(self._link_halos[aid], self.link_items[aid],
+                           self.problem.animal_map[aid].node, self.problem.shelter_map[sid].node)
+            cv.itemconfigure(f"link{aid}", state="normal")
+        cv.itemconfigure("trying", state="hidden")
+        counts = {}
+        for sid in self.solution.assignment.values():
+            counts[sid] = counts.get(sid, 0) + 1
+        self._set_counts(counts)
 
     def _render_routing(self, index):
         cv = self.board
-        self._set_tree_counts(self.tree_view.show(self.tree.total_records))
+        self._show_tree_at(self.tree.total_records, self.states[-1] if self.states else None)
+        self._apply_search(self.route_total)
         for aid in self.link_items:
             cv.itemconfigure(f"link{aid}", state="hidden")
         cv.itemconfigure("trying", state="hidden")
@@ -2074,7 +2376,7 @@ class _Window:
             counts[sid] = counts.get(sid, 0) + 1
         self._set_counts(counts)
 
-        self.now_step.config(text=f"Routing step {index + 1} of {self.n_route}")
+        self.now_step.config(text=f"Delivery step {index + 1} of {self.n_route}")
         self._r_delivered.config(text=f"{len(delivered_all)} of {len(self.needing)}")
         if index >= self.n_route - 1:
             note = "All routes complete. Press R to replay, or any other key to close."
@@ -2083,6 +2385,15 @@ class _Window:
         self.now_note.config(text=note)
 
     # ----- playback -----
+
+    def _playback_delay(self):
+        if self.index is not None and self.index < self.n_assign:
+            mode = self.states[self.index]["mode"]
+            if mode == "solution":
+                return max(self.delay_ms, ASSIGN_SOLUTION_MS)
+            if mode == "final":
+                return max(self.delay_ms, ASSIGN_FINAL_MS)
+        return self.delay_ms
 
     def _tick(self):
         self._tick_id = None
@@ -2094,10 +2405,10 @@ class _Window:
             return
         if not self.paused and not self.finished:
             now = time.perf_counter()
-            if self.last_step is None or (now - self.last_step) * 1000.0 >= self.delay_ms:
-                self.last_step = now
+            if self.last_step is None or (now - self.last_step) * 1000.0 >= self._playback_delay():
                 nxt = 0 if self.index is None else self.index + 1
                 self._render(nxt)
+                self.last_step = time.perf_counter()
         self._tick_id = self.root.after(TICK_MS, self._tick)
 
     def _on_delay_var(self, *_):
@@ -2115,7 +2426,7 @@ class _Window:
             self.restart()
             return
         self.paused = not self.paused
-        self.last_step = None
+        self.last_step = None if self.index is None else time.perf_counter()
         self._render_state_labels()
 
     def restart(self):
@@ -2124,6 +2435,7 @@ class _Window:
         self.last_step = None
         if self.n_frames and self.try_item is not None:
             self._render(0)
+            self.last_step = time.perf_counter()
         else:
             self._render_state_labels()
 
@@ -2195,14 +2507,18 @@ class _Window:
 
 class Visualizer:
     def __init__(self, cell_size=None, show_paths=True, interval=150,
-                 assign_max_frames=ASSIGN_MAX_FRAMES, start="maximized"):
+                 assign_max_frames=ASSIGN_MAX_FRAMES, start="maximized",
+                 route_max_frames=ROUTE_MAX_FRAMES):
         """cell_size: the largest size of a map cell at Fit, in inches. None means
                       no limit: the map fills the board. Zoom can go past it.
         show_paths: draw each vehicle's full route line along the stored paths.
         interval: starting milliseconds between frames; the slider changes it.
-        assign_max_frames: longest phase 1 in frames; longer traces are sampled.
+        assign_max_frames: target limit for ordinary assignment replay frames.
+                           Short traces show every event. All improving complete
+                           assignments are shown, even past the frame target.
         start: "maximized" (default), "window" for an ordinary sized window, or
-               "fullscreen" for borderless fullscreen. F11 toggles fullscreen."""
+               "fullscreen" for borderless fullscreen. F11 toggles fullscreen.
+        route_max_frames: target number of frames for the route-search phase."""
         if start not in ("maximized", "window", "fullscreen"):
             raise ValueError(f"unknown start mode {start!r}")
         self.cell_size = cell_size
@@ -2211,6 +2527,7 @@ class Visualizer:
         self.show_paths = show_paths
         self.interval = interval
         self.assign_max_frames = assign_max_frames
+        self.route_max_frames = route_max_frames
         self.start = start
         self.frame_count = 0
         self._path_cache = None
@@ -2222,20 +2539,93 @@ class Visualizer:
 
     def animate(self, problem, solution, assignment_trace=None,
                 assignment_label="Assignment", assignment_stats=None,
-                routing_stats=None, dist=None):
+                routing_stats=None, dist=None, *, parent=None, paths=None,
+                show_assignment=False):
         """Builds the window for one run and returns it. Call mainloop() on the
         result to play the animation. The window must stay referenced while it runs.
 
         Phase 1 replays assignment_trace (from csp.py) when one is given. Phase 2
-        plays the vehicle routes. assignment_label names the method in the header.
-        assignment_stats holds the assignment's numbers (nodes, backtracks, runtime).
-        routing_stats holds the routing search's numbers (evaluations, runtime,
-        start_cost, final_cost). dist is the distance matrix; it is computed here
-        only when not supplied."""
+        replays the routing search from routing_stats["trace"] (from search.py).
+        Phase 3 plays the vehicle routes. assignment_label names the method in the
+        header. assignment_stats holds the assignment's numbers (nodes, backtracks,
+        runtime). routing_stats holds the routing search's numbers (evaluations,
+        runtime, start_cost, final_cost, trace). dist is the distance matrix; it is
+        computed here only when not supplied. With a parent, the replay shares the
+        parent's Tk event loop. Pass saved paths to replay a computed plan directly."""
         if dist is None:
             dist = build_distance_matrix(problem)
         return _Window(self, problem, solution, dist, assignment_trace,
-                       assignment_label, assignment_stats, routing_stats)
+                       assignment_label, assignment_stats, routing_stats,
+                       parent=parent, paths=paths, show_assignment=show_assignment)
+
+
+def _run_exact_with_progress(problem, dist):
+    """Run the bounded benchmark while Tk stays responsive to cancellation."""
+    cancelled = threading.Event()
+    results = queue.SimpleQueue()
+    response = []
+    progress = tk.Tk()
+    progress.title("Exact benchmark")
+    progress.configure(bg=PANEL, padx=24, pady=20)
+    progress.resizable(False, False)
+    tk.Label(progress, text="Searching for the optimal rescue plan", bg=PANEL, fg=TEXT,
+             font=display_font(15)).pack(anchor="w")
+    elapsed = tk.Label(progress, text="", bg=PANEL, fg=MUTED, font=body_font(10))
+    elapsed.pack(anchor="w", pady=(8, 14))
+
+    def cancel(_event=None):
+        cancelled.set()
+        progress.quit()
+
+    tk.Button(progress, text="Cancel", command=cancel).pack(anchor="e")
+    progress.protocol("WM_DELETE_WINDOW", cancel)
+    progress.bind("<Escape>", cancel)
+    started = time.perf_counter()
+
+    def search():
+        try:
+            solution = solve_exact(problem, dist, time_limit=EXACT_DEMO_SECONDS,
+                                   should_cancel=cancelled.is_set)
+        except Exception as error:
+            results.put(error)
+        else:
+            results.put((solution, time.perf_counter() - started))
+
+    def poll():
+        nonlocal poll_id
+        poll_id = None
+        try:
+            result = results.get_nowait()
+        except queue.Empty:
+            elapsed.config(text=f"{time.perf_counter() - started:.1f} s elapsed "
+                                f"\u00b7 {EXACT_DEMO_SECONDS:g} s search limit")
+            poll_id = progress.after(50, poll)
+        else:
+            response.append(result)
+            progress.quit()
+
+    threading.Thread(target=search, daemon=True).start()
+    poll_id = progress.after(0, poll)
+    try:
+        progress.mainloop()
+        if cancelled.is_set():
+            return None
+        result = response[0]
+        if isinstance(result, ExactSearchStopped):
+            messagebox.showwarning(
+                "Exact benchmark stopped",
+                f"{result}\n\nTry fewer animals or vans, or choose Greedy, Hill, or Anneal.",
+                parent=progress,
+            )
+            return None
+        if isinstance(result, Exception):
+            messagebox.showerror("Exact benchmark failed", str(result), parent=progress)
+            raise result
+        return result
+    finally:
+        if poll_id is not None:
+            progress.after_cancel(poll_id)
+        progress.destroy()
 
 
 if __name__ == "__main__":
@@ -2256,7 +2646,8 @@ if __name__ == "__main__":
     add("--shelter-caps", nargs="*", default=[], metavar="ID:DOG,CAT,BIRD",
         help="per-shelter capacities, e.g. 0:2,-,1 (- keeps the generated value)")
     add("--assignment", choices=("csp", "greedy"), default=DEFAULT_RUN["assignment"])
-    add("--routing", choices=ROUTING_METHODS, default=DEFAULT_RUN["routing"])
+    add("--routing", "--plan-method", choices=PLAN_METHODS, default=DEFAULT_RUN["routing"],
+        help="planning method. Exact chooses both shelters and vehicle routes")
     add("--w-dist", type=float, default=DEFAULT_RUN["w_dist"])
     add("--w-sev", type=float, default=DEFAULT_RUN["w_sev"])
     add("--w-over", type=float, default=DEFAULT_RUN["w_over"])
@@ -2310,28 +2701,22 @@ if __name__ == "__main__":
         start = "maximized"
 
     trace = []
-    if opts["assignment"] == "csp":
-        solver = CspSolver()
-        assignment = solver.solve(problem, dist, trace=trace)
-        label = "CSP solver assignment"
-        assign_stats = dict(solver.stats)
+    if opts["routing"] == EXACT:
+        result = _run_exact_with_progress(problem, dist)
+        if result is None:
+            sys.exit(0)
+        solution, runtime = result
+        label = "Exact benchmark"
+        assign_stats = {}
+        routing_stats = {"method": EXACT, "runtime": runtime}
     else:
-        started = time.perf_counter()
-        assignment = greedy_assignment(problem, dist, trace=trace)
-        label = "Greedy assignment"
-        assign_stats = {"runtime": time.perf_counter() - started}
+        try:
+            assignment, label, assign_stats = run_assignment(problem, dist, opts["assignment"], trace)
+        except ValueError as error:
+            print(error)
+            sys.exit(1)
 
-    if assignment is None:
-        print("No feasible shelter assignment exists for this instance.")
-        sys.exit(1)
-
-    search_seed = opts["search_seed"] if opts["search_seed"] is not None else opts["seed"]
-    routes, routing_stats = optimize_routes_with_stats(
-        problem, assignment, dist, method=opts["routing"],
-        seed=search_seed, iterations=opts["iterations"])
-    routing_stats["method"] = opts["routing"]
-    routing_stats["seed"] = search_seed
-    solution = Solution(assignment, routes)
+        solution, routing_stats = run_routing(problem, dist, assignment, opts)
 
     viz = Visualizer(cell_size=args.cell_size, show_paths=not args.no_paths,
                      interval=args.interval, start=start)

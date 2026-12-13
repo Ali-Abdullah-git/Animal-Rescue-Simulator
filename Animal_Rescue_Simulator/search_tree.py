@@ -30,20 +30,21 @@ Link styles: each placement's link to its parent is drawn as one of
     faded      undone branch (grey, 1 px)
     edge       ordinary placement link (dark blue-grey, 1 px)
 
-The best complete assignment is the last one found, because the solver only
-records a complete assignment when it beats the previous best. Its path is
-green even after the search has undone every branch, so the final picture
-always shows the answer.
+The green path marks the best complete assignment found in the records shown.
+Long replays can show selected branches, preserving the original trace positions.
 
 Tk drawing lives in TreeCanvas. Coordinates are whole pixels so lines stay
 crisp. Each link has one item per layer, and only the item for the current
 style is shown, so the stacking order never changes while the tree plays.
 """
 
+from math import ceil
+
 from csp import (TRACE_TRY, TRACE_ASSIGN, TRACE_PRUNE, TRACE_WIPEOUT,
                  TRACE_REJECT, TRACE_UNDO, TRACE_SOLUTION)
 
 TREE_NODE_LIMIT = 3000          # larger trees are cut off, and the view says so
+PRUNED_BRANCH_SAMPLES = 8       # at most one rejected branch per interval of a long trace
 
 _UNSET = object()
 
@@ -77,19 +78,71 @@ class TreeNode:
         self.row = 0.0                  # vertical position in leaf rows (layout)
 
 
+def _trace_placements(trace):
+    """Yield each event's original placement index and the current branch."""
+    pending = None
+    path = []
+    for index, event in enumerate(trace):
+        kind = event[0]
+        if kind == TRACE_TRY:
+            pending = index
+            placement = index
+        elif kind == TRACE_ASSIGN:
+            placement = (pending if pending is not None and trace[pending][1:3] == event[1:3]
+                         else index)
+            path.append(placement)
+            pending = None
+        elif kind in (TRACE_PRUNE, TRACE_REJECT):
+            placement = pending
+            pending = None
+        elif kind == TRACE_UNDO:
+            placement = path.pop() if path else None
+        else:
+            placement = path[-1] if path else None
+        yield index, placement, path
+
+
+def _selected_events(trace, preview_events):
+    """Select real branches and all their events, including how they ended."""
+    retained = set(range(preview_events))
+    remaining = len(trace) - preview_events
+    stride = max(1, (remaining + PRUNED_BRANCH_SAMPLES - 1) // PRUNED_BRANCH_SAMPLES)
+    next_sample = preview_events
+    for index, placement, path in _trace_placements(trace):
+        kind = trace[index][0]
+        if kind == TRACE_SOLUTION:
+            retained.update(path)
+        elif index >= next_sample and kind in (TRACE_PRUNE, TRACE_REJECT, TRACE_WIPEOUT):
+            retained.update(path)
+            if placement is not None:
+                retained.add(placement)
+            bucket = (index - preview_events) // stride
+            next_sample = preview_events + (bucket + 1) * stride
+
+    # Ancestors of every kept placement are also kept. Omitting the intervening
+    # branches therefore leaves the same parent-child relationships in the tree.
+    return ((index, trace[index]) for index, placement, _ in _trace_placements(trace)
+            if placement in retained)
+
+
 class SearchTree:
-    def __init__(self, trace, limit=TREE_NODE_LIMIT):
+    def __init__(self, trace, limit=TREE_NODE_LIMIT, *, record_limit=None, compact_after=None):
+        """Build a full tree or keep selected branches after the detailed opening."""
         self.nodes = []
         self.total_records = len(trace)
         self.cut_pos = len(trace)       # records the tree covers
         self.truncated = False
+        self.sampled = compact_after is not None and compact_after < len(trace)
         self.tries = 0
         self.solution_nodes = []        # complete assignments, in the order found
         self.root = self._add(None, 0, None, None, -1)
         self.root.placed_at = -1
         self._path = [self.root]        # placements on the current branch, root first
         self._pending = None            # the TRY that is not resolved yet
-        self._build(trace, limit)
+        if record_limit is not None and record_limit < self.cut_pos:
+            self._cut(max(0, record_limit))
+        events = (_selected_events(trace, compact_after) if self.sampled else enumerate(trace))
+        self._build(events, limit)
         self._finish(trace)
         self.max_depth = max(node.depth for node in self.nodes)
         self._layout()
@@ -107,8 +160,11 @@ class SearchTree:
         self.truncated = True
         self.cut_pos = index
 
-    def _build(self, trace, limit):
-        for index, (kind, aid, sid, _cost) in enumerate(trace):
+    def _build(self, events, limit):
+        for index, (kind, aid, sid, _cost) in events:
+            if index >= self.cut_pos:
+                return
+
             if kind == TRACE_TRY:
                 if len(self.nodes) >= limit:
                     self._cut(index)
@@ -232,7 +288,7 @@ class SearchTree:
             style = self.style(node, pos)
             if style is None:
                 continue
-            if style == "faded" and node.id in on_best:
+            if style in ("path", "faded") and node.id in on_best:
                 style = "complete"
             dots[node.id] = style
             if node is self.root:
@@ -241,10 +297,10 @@ class SearchTree:
             counts["deepest"] = max(counts["deepest"], node.depth)
             if style in buckets:
                 counts[buckets[style]] += 1
-            if style == "path":
-                link = "path"
-            elif node.id in on_best:
+            if node.id in on_best:
                 link = "complete"
+            elif style == "path":
+                link = "path"
             elif style == "faded":
                 link = "faded"
             else:
@@ -292,6 +348,7 @@ class TreeCanvas:
 
         # Column guides and labels. The end labels are anchored inside the canvas
         # so they are never clipped.
+        label_step = max(1, ceil(23 / col_w))
         for d in range(cols + 1):
             x = round(self.PAD_X + d * col_w)
             cv.create_line(x, self.PAD_TOP - 2, x, self.height - self.PAD_BOTTOM,
@@ -299,7 +356,7 @@ class TreeCanvas:
             if d == 0:
                 cv.create_text(2, 3, text="start", anchor="nw", fill=c["muted"],
                                font=label_font)
-            else:
+            elif d == cols or (d % label_step == 0 and cols - d >= label_step):
                 cv.create_text(x, 3, text=f"#{d}", anchor="n", fill=c["muted"],
                                font=label_font)
 
