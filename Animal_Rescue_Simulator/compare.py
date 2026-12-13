@@ -1541,11 +1541,13 @@ class ComparisonWindow(tk.Toplevel):
         self.minsize(1120, 700)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Destroy>", self._on_destroy)
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<F11>", self._on_f11)
+        self.bind("<Escape>", self._on_escape)
         self._build()
         self._place()
         self._show_tab("overview")
         self.start()
+        self.after_idle(self._take_focus)
 
     # ----- window structure -----
 
@@ -1554,6 +1556,41 @@ class ComparisonWindow(tk.Toplevel):
             self.state("zoomed")
         except tk.TclError:
             self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight() - 60}+0+0")
+            
+        # ----- full screen -----
+
+    def _take_focus(self):
+        """Gives the report keyboard focus when it opens, so F11 works at once."""
+        try:
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _is_fullscreen(self):
+        # Read the real state from Tk, so a change made by the window manager is seen
+        try:
+            return bool(int(self.attributes("-fullscreen")))
+        except (tk.TclError, ValueError):
+            return False
+
+    def set_fullscreen(self, on):
+        try:
+            self.attributes("-fullscreen", bool(on))
+        except tk.TclError:
+            pass
+
+    def _on_f11(self, _event):
+        self.set_fullscreen(not self._is_fullscreen())
+        return "break"
+
+    def _on_escape(self, _event):
+        # Escape leaves fullscreen first, as in the visualizer; otherwise it closes the report
+        if self._is_fullscreen():
+            self.set_fullscreen(False)
+        else:
+            self.destroy()
+        return "break"
 
     def _build(self):
         # Packing order matters: header and tabs at the top, footer at the bottom,
